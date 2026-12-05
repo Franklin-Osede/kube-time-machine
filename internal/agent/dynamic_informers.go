@@ -81,7 +81,7 @@ func (d *DynamicInformers) WithSyncTimeout(timeout time.Duration) *DynamicInform
 }
 
 // WithWatchErrorTolerance sets how long list/watch calls may keep failing before
-// WatchHealthy reports false. Call it before Start.
+// WatchStatus reports unhealthy. Call it before Start.
 func (d *DynamicInformers) WithWatchErrorTolerance(t time.Duration) *DynamicInformers {
 	d.watchTolerance = t
 	return d
@@ -94,12 +94,12 @@ func (d *DynamicInformers) tolerance() time.Duration {
 	return DefaultWatchErrorTolerance
 }
 
-// WatchHealthy reports whether every dynamic watch still delivers the
-// cluster's changes; see Informers.WatchHealthy. True with no GVRs.
-func (d *DynamicInformers) WatchHealthy() bool {
+// WatchStatus is Informers.WatchStatus for the dynamic watches. Healthy
+// with no GVRs.
+func (d *DynamicInformers) WatchStatus() (bool, time.Time) {
 	d.watchMu.Lock()
 	defer d.watchMu.Unlock()
-	return allHealthy(d.watches)
+	return watchStatus(d.watches)
 }
 
 // Start runs the informers and blocks until ctx is cancelled, returning
@@ -134,7 +134,8 @@ func (d *DynamicInformers) Start(ctx context.Context) error {
 		d.watchMu.Lock()
 		d.watches = append(d.watches, w)
 		d.watchMu.Unlock()
-		reg, err := inf.AddEventHandler(handler)
+		w.store = inf.GetStore()
+		reg, err := inf.AddEventHandler(w.tracking(handler))
 		if err != nil {
 			return fmt.Errorf("agent: dynamic: register handler for %s: %w", gvr.Resource, err)
 		}

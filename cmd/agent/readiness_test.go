@@ -18,7 +18,9 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/Franklin-Osede/kube-time-machine/internal/agent"
+	"github.com/Franklin-Osede/kube-time-machine/internal/delta"
 	"github.com/Franklin-Osede/kube-time-machine/internal/storage"
+	"github.com/Franklin-Osede/kube-time-machine/pkg/types"
 )
 
 // A watch that keeps failing must fail readiness even while flushes keep
@@ -69,7 +71,7 @@ func TestReadinessFailsWhileWatchIsBrokenAndRecovers(t *testing.T) {
 	go func() { defer wg.Done(); _ = snap.Run(ctx, inf.Ready()) }()
 	t.Cleanup(func() { cancel(); wg.Wait() })
 
-	ready := readiness(inf.Ready(), []func() bool{inf.WatchHealthy}, snap, time.Second)
+	ready := readiness(inf.Ready(), []watchStatus{inf.WatchStatus}, snap, time.Second)
 	waitFor(t, "ready before the outage", ready)
 
 	// Revoke access and end the open watch, as a watch renewal would.
@@ -97,12 +99,69 @@ func TestReadinessFailsWhileWatchIsBrokenAndRecovers(t *testing.T) {
 
 	broken.Store(false)
 	waitFor(t, "ready again after the relist", ready)
-	// The relist queues the items before the handler copies them into the
-	// buffer, so the two are milliseconds apart rather than ordered.
-	waitFor(t, "the change made during the outage reaching the buffer", func() bool {
-		_, ok := buf.Snapshot()[agent.KeyForConfigMap(missed)]
-		return ok
-	})
+	// Ready means recorded: the change made during the outage is in the
+	// buffer and in a snapshot already on disk.
+	if _, ok := buf.Snapshot()[agent.KeyForConfigMap(missed)]; !ok {
+		t.Fatal("ready before the change made during the outage reached the buffer")
+	}
+	if _, ok := latestSnapshot(t, store)[agent.KeyForConfigMap(missed)]; !ok {
+		t.Fatal("ready before a snapshot recorded the change made during the outage")
+	}
+}
+
+// Catching up fills the buffer; readiness waits until a flush that read the
+// buffer after that has succeeded.
+func TestReadinessWaitsForAFlushAfterCatchUp(t *testing.T) {
+	buf := agent.NewBuffer()
+	store, err := storage.NewLocal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	// No periodic flush in the test's lifetime; a buffered change triggers one.
+	snap := agent.NewSnapshotter(buf, store, time.Hour, 3).WithBurstFlush(1, 5*time.Millisecond)
+	synced := make(chan struct{})
+	close(synced)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); _ = snap.Run(ctx, synced) }()
+	t.Cleanup(func() { cancel(); <-done })
+	waitFor(t, "the initial flush", func() bool { return snap.FlushHealthy(3, 0) })
+
+	caughtUpAt := time.Now()
+	ready := readiness(synced, []watchStatus{func() (bool, time.Time) { return true, caughtUpAt }}, snap, 0)
+	if ready() {
+		t.Fatal("ready on a flush that read the buffer before the catch-up")
+	}
+	buf.Upsert(agent.KeyForConfigMap(&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "x", Namespace: "default"}}), []byte(`{}`))
+	waitFor(t, "ready after the next flush", ready)
+}
+
+// latestSnapshot reconstructs the newest snapshot in store.
+func latestSnapshot(t *testing.T, store storage.Store) delta.Snapshot {
+	t.Helper()
+	ctx := context.Background()
+	metas, err := store.List(ctx)
+	if err != nil || len(metas) == 0 {
+		t.Fatalf("list snapshots: %v (%d)", err, len(metas))
+	}
+	var chain []storage.Loaded
+	for id := metas[len(metas)-1].ID; ; {
+		l, err := store.Get(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		chain = append(chain, l)
+		if l.Meta.Kind == types.KindFull {
+			break
+		}
+		id = l.Meta.PrevID
+	}
+	out := chain[len(chain)-1].Full
+	for i := len(chain) - 2; i >= 0; i-- {
+		out = delta.Apply(out, chain[i].Delta)
+	}
+	return out
 }
 
 func waitFor(t *testing.T, what string, cond func() bool) {

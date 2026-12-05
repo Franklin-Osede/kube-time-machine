@@ -29,6 +29,7 @@ func TestWatchHealthFollowsListAndWatchCalls(t *testing.T) {
 		w       *watchHealth
 		clock   *time.Time
 		listErr error
+		listObj runtime.Object
 		watchEr error
 		lw      cache.ListerWatcherWithContext
 	}
@@ -41,6 +42,9 @@ func TestWatchHealthFollowsListAndWatchCalls(t *testing.T) {
 			func(context.Context, metav1.ListOptions) (runtime.Object, error) {
 				if tr.listErr != nil {
 					return nil, tr.listErr
+				}
+				if tr.listObj != nil {
+					return tr.listObj, nil
 				}
 				return &corev1.ConfigMapList{}, nil
 			},
@@ -83,16 +87,25 @@ func TestWatchHealthFollowsListAndWatchCalls(t *testing.T) {
 		}
 	})
 
-	t.Run("a watch refused with 429 counts, though client-go retries it silently", func(t *testing.T) {
+	t.Run("a watch refused with 429 counts, and recovery goes through a relist", func(t *testing.T) {
 		tr := newTracker()
 		watchCall(tr, k8serrors.NewTooManyRequests("throttled", 1))
 		advance(tr, 2*time.Minute)
 		if tr.w.healthy() {
 			t.Fatal("persistent 429 on watch left the tracker healthy")
 		}
-		watchCall(tr, nil)
+		// Resuming the old stream would hide when its backlog reaches the
+		// buffer, so the tracker makes the reflector relist instead.
+		tr.watchEr = nil
+		if _, err := tr.lw.WatchWithContext(ctx, metav1.ListOptions{}); !k8serrors.IsResourceExpired(err) {
+			t.Fatalf("watch after an outage: err = %v, want expired so the reflector relists", err)
+		}
+		if tr.w.healthy() {
+			t.Fatal("healthy before any relist")
+		}
+		list(tr, nil)
 		if !tr.w.healthy() {
-			t.Fatal("a watch that opened did not recover")
+			t.Fatal("still unhealthy after a relist with nothing to deliver")
 		}
 	})
 
@@ -136,6 +149,133 @@ func TestWatchHealthFollowsListAndWatchCalls(t *testing.T) {
 		advance(tr, 30*time.Second)
 		if !tr.w.healthy() {
 			t.Fatal("the new streak inherited the old start time")
+		}
+	})
+}
+
+// After an outage the tracker stays unhealthy until the handler has passed
+// everything the relist changed to the buffer: a successful list is only the
+// API server answering, and Replace reaches the handler asynchronously.
+func TestWatchRecoveryWaitsForDelivery(t *testing.T) {
+	forbidden := k8serrors.NewForbidden(schema.GroupResource{Resource: "configmaps"}, "", errors.New("denied"))
+	cm := func(name, rv string) *corev1.ConfigMap {
+		return &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: name, ResourceVersion: rv}}
+	}
+	now := time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC)
+	newTracker := func(pages ...*corev1.ConfigMapList) (*watchHealth, cache.ListerWatcherWithContext, *error) {
+		w := newWatchHealth("configmaps")
+		w.now = func() time.Time { return now }
+		w.setTolerance(time.Minute)
+		store := cache.NewStore(cache.MetaNamespaceKeyFunc)
+		for _, o := range []*corev1.ConfigMap{cm("changed", "1"), cm("deleted", "1"), cm("same", "1")} {
+			_ = store.Add(o)
+		}
+		w.store = store
+		var listErr error
+		lw := w.listerWatcher(
+			func(_ context.Context, o metav1.ListOptions) (runtime.Object, error) {
+				if listErr != nil {
+					return nil, listErr
+				}
+				if o.Continue == "" {
+					return pages[0], nil
+				}
+				return pages[1], nil
+			},
+			func(context.Context, metav1.ListOptions) (watch.Interface, error) { return watch.NewFake(), nil },
+		).(cache.ListerWatcherWithContext)
+		return w, lw, &listErr
+	}
+	breakFor := func(lw cache.ListerWatcherWithContext, listErr *error, d time.Duration) {
+		*listErr = forbidden
+		_, _ = lw.ListWithContext(context.Background(), metav1.ListOptions{})
+		now = now.Add(d)
+		*listErr = nil
+	}
+
+	t.Run("single page", func(t *testing.T) {
+		w, lw, listErr := newTracker(&corev1.ConfigMapList{Items: []corev1.ConfigMap{
+			*cm("changed", "2"), *cm("same", "1"), *cm("created", "3"),
+		}})
+		breakFor(lw, listErr, 2*time.Minute)
+		if _, err := lw.ListWithContext(context.Background(), metav1.ListOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		steps := []struct {
+			obj     any
+			deleted bool
+		}{
+			{cm("changed", "1"), false}, // an older event still in the queue
+			{cm("changed", "2"), false},
+			{cm("created", "3"), false},
+			{cache.DeletedFinalStateUnknown{Key: "default/deleted", Obj: cm("deleted", "1")}, true},
+		}
+		for i, s := range steps {
+			if ok, _ := w.status(); ok {
+				t.Fatalf("healthy after %d of %d deliveries", i, len(steps)-1)
+			}
+			w.delivered(s.obj, s.deleted)
+		}
+		ok, at := w.status()
+		if !ok || !at.Equal(now) {
+			t.Fatalf("after every delivery: healthy=%v caughtUpAt=%v, want true and %v", ok, at, now)
+		}
+	})
+
+	t.Run("paginated relist", func(t *testing.T) {
+		w, lw, listErr := newTracker(
+			&corev1.ConfigMapList{ListMeta: metav1.ListMeta{Continue: "page2"}, Items: []corev1.ConfigMap{*cm("same", "1")}},
+			&corev1.ConfigMapList{Items: []corev1.ConfigMap{*cm("changed", "1"), *cm("deleted", "1")}},
+		)
+		breakFor(lw, listErr, 2*time.Minute)
+		if _, err := lw.ListWithContext(context.Background(), metav1.ListOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if ok, _ := w.status(); ok {
+			t.Fatal("healthy after the first of two pages")
+		}
+		if _, err := lw.ListWithContext(context.Background(), metav1.ListOptions{Continue: "page2"}); err != nil {
+			t.Fatal(err)
+		}
+		// Every listed object matches the cache: nothing is owed.
+		if ok, _ := w.status(); !ok {
+			t.Fatal("unhealthy after a relist that changed nothing")
+		}
+	})
+
+	t.Run("a second relist keeps what the first still owes", func(t *testing.T) {
+		w, lw, listErr := newTracker(&corev1.ConfigMapList{Items: []corev1.ConfigMap{
+			*cm("changed", "2"), *cm("deleted", "1"), *cm("same", "1"),
+		}})
+		breakFor(lw, listErr, 2*time.Minute)
+		if _, err := lw.ListWithContext(context.Background(), metav1.ListOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		// The informer applies the relist to its cache before the handler
+		// sees it; then the new watch fails and the reflector relists. The
+		// second list matches the cache, yet the handler still owes "changed".
+		_ = w.store.Update(cm("changed", "2"))
+		breakFor(lw, listErr, time.Second)
+		if _, err := lw.ListWithContext(context.Background(), metav1.ListOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if ok, _ := w.status(); ok {
+			t.Fatal("healthy before the handler delivered what the first relist changed")
+		}
+		w.delivered(cm("changed", "2"), false)
+		if ok, _ := w.status(); !ok {
+			t.Fatal("unhealthy after the owed delivery")
+		}
+	})
+
+	t.Run("a short blip needs no catch-up", func(t *testing.T) {
+		w, lw, listErr := newTracker(&corev1.ConfigMapList{Items: []corev1.ConfigMap{*cm("changed", "2")}})
+		breakFor(lw, listErr, 10*time.Second)
+		if _, err := lw.ListWithContext(context.Background(), metav1.ListOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if ok, at := w.status(); !ok || !at.IsZero() {
+			t.Fatalf("healthy=%v caughtUpAt=%v after a blip inside the tolerance", ok, at)
 		}
 	})
 }

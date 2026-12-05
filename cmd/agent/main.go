@@ -128,9 +128,9 @@ func run() error {
 	g, gctx := errgroup.WithContext(ctx)
 	g.Go(func() error { return inf.Start(gctx) })
 	g.Go(func() error { return dynInf.Start(gctx) })
-	watchHealthy := []func() bool{inf.WatchHealthy, dynInf.WatchHealthy}
-	healthSrv := health.New(*healthAddr, readiness(allReady, watchHealthy, snap, maxFlushAge(*interval))).
-		WithMetrics(func() string { return agentMetrics(buf, snap, watchHealthy) })
+	watches := []watchStatus{inf.WatchStatus, dynInf.WatchStatus}
+	healthSrv := health.New(*healthAddr, readiness(allReady, watches, snap, maxFlushAge(*interval))).
+		WithMetrics(func() string { return agentMetrics(buf, snap, watches) })
 	g.Go(func() error { return healthSrv.Run(gctx) })
 	g.Go(func() error { return snap.Run(gctx, allReady) })
 
@@ -144,21 +144,24 @@ func run() error {
 	return nil
 }
 
+// watchStatus is Informers.WatchStatus or DynamicInformers.WatchStatus.
+type watchStatus func() (healthy bool, caughtUpAt time.Time)
+
 // readiness is the /readyz check. Ready means the history is current: the
-// caches synced, every watch still delivers changes, and a flush succeeded
-// recently. Synced caches and successful flushes alone are not enough: with
-// its watch forbidden, an informer keeps serving its last cache, and the
-// agent keeps writing that stale state as if it were the cluster.
-func readiness(synced <-chan struct{}, watches []func() bool, snap *agent.Snapshotter, maxAge time.Duration) func() bool {
+// caches synced, every handler still delivers changes to the buffer, a flush
+// succeeded recently, and, after a watch outage, a flush that read the buffer
+// once the relisted state had reached it has succeeded. Synced caches and
+// successful flushes alone are not enough: with its watch forbidden, an
+// informer keeps serving its last cache, and the agent keeps writing that
+// stale state as if it were the cluster.
+func readiness(synced <-chan struct{}, watches []watchStatus, snap *agent.Snapshotter, maxAge time.Duration) func() bool {
 	return func() bool {
 		ok := health.Ready(synced)
-		for _, healthy := range watches {
-			// Every check runs, so each tracker notices its own recovery.
-			if !healthy() {
-				ok = false
-			}
+		for _, status := range watches {
+			healthy, caughtUpAt := status()
+			ok = ok && healthy && snap.FlushedSince(caughtUpAt)
 		}
-		return snap.FlushHealthy(3, maxAge) && ok
+		return ok && snap.FlushHealthy(3, maxAge)
 	}
 }
 
@@ -212,7 +215,7 @@ func validateConfig(interval time.Duration, fullEvery, burstThreshold, retainDay
 
 // agentMetrics renders the /metrics page in Prometheus text format,
 // sampled fresh on every request.
-func agentMetrics(buf *agent.Buffer, snap *agent.Snapshotter, watches []func() bool) string {
+func agentMetrics(buf *agent.Buffer, snap *agent.Snapshotter, watches []watchStatus) string {
 	var b strings.Builder
 	entries := buf.Len()
 	pending := buf.PendingChanges()
@@ -240,12 +243,12 @@ func agentMetrics(buf *agent.Buffer, snap *agent.Snapshotter, watches []func() b
 	fmt.Fprintf(&b, "ktm_last_flush_success_timestamp_seconds %.3f\n\n", lastSuccess)
 
 	watchOK := 1
-	for _, healthy := range watches {
-		if !healthy() {
+	for _, status := range watches {
+		if healthy, _ := status(); !healthy {
 			watchOK = 0
 		}
 	}
-	b.WriteString("# HELP ktm_watch_healthy 1 while every watch delivers changes; 0 once list/watch errors persist, when new snapshots repeat stale state.\n")
+	b.WriteString("# HELP ktm_watch_healthy 1 while every watch delivers changes; 0 once list/watch errors persist, when new snapshots repeat stale state, until a relist reaches the buffer.\n")
 	b.WriteString("# TYPE ktm_watch_healthy gauge\n")
 	fmt.Fprintf(&b, "ktm_watch_healthy %d\n", watchOK)
 

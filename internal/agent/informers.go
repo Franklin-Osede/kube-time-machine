@@ -64,11 +64,12 @@ func NewInformers(client kubernetes.Interface, buf *Buffer, resync time.Duration
 	}
 	// AddEventHandler fails only on a stopped informer; these are new and not
 	// yet started, so an error here is a programming bug.
-	depReg, err := in.deployInf.AddEventHandler(in.deploymentHandler())
+	deployHealth.store, cmHealth.store = in.deployInf.GetStore(), in.cmInf.GetStore()
+	depReg, err := in.deployInf.AddEventHandler(deployHealth.tracking(in.deploymentHandler()))
 	if err != nil {
 		panic(fmt.Errorf("agent: register Deployment handler: %w", err))
 	}
-	cmReg, err := in.cmInf.AddEventHandler(in.configMapHandler())
+	cmReg, err := in.cmInf.AddEventHandler(cmHealth.tracking(in.configMapHandler()))
 	if err != nil {
 		panic(fmt.Errorf("agent: register ConfigMap handler: %w", err))
 	}
@@ -77,7 +78,7 @@ func NewInformers(client kubernetes.Interface, buf *Buffer, resync time.Duration
 }
 
 // WithWatchErrorTolerance sets how long list/watch errors may persist before
-// WatchHealthy reports false. The default is DefaultWatchErrorTolerance.
+// WatchStatus reports unhealthy. The default is DefaultWatchErrorTolerance.
 func (i *Informers) WithWatchErrorTolerance(d time.Duration) *Informers {
 	for _, w := range i.watches {
 		w.setTolerance(d)
@@ -85,11 +86,14 @@ func (i *Informers) WithWatchErrorTolerance(d time.Duration) *Informers {
 	return i
 }
 
-// WatchHealthy reports whether both watches still deliver the cluster's
-// changes. It turns false once list/watch calls keep failing past the
-// tolerance with none succeeding, and true again after one; see watchHealth.
-func (i *Informers) WatchHealthy() bool {
-	return allHealthy(i.watches)
+// WatchStatus reports whether both handlers still deliver the cluster's
+// changes to the buffer, and when the latest recovery from an outage reached
+// the buffer (zero if none). It turns unhealthy once list/watch calls keep
+// failing past the tolerance, and healthy again only after a relist has
+// reached the buffer; see watchHealth. A flush that read the buffer before
+// the returned time recorded stale state.
+func (i *Informers) WatchStatus() (bool, time.Time) {
+	return watchStatus(i.watches)
 }
 
 // Start runs the informers and blocks until ctx is cancelled, returning

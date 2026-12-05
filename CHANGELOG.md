@@ -49,8 +49,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   snapshots, so the history claimed a state the cluster no longer had.
   Readiness now returns 503 once list and watch calls keep failing for a
   minute, including 429 and connection-refused errors that client-go retries
-  silently, and recovers as soon as one succeeds. The informers sync with a
-  plain list instead of WatchList, so that success is observable.
+  silently. After such an outage the agent relists instead of resuming the
+  watch, and readiness returns only once the relisted state has reached the
+  buffer and a flush taken after that has succeeded. The informers sync with
+  a plain list instead of WatchList, so that a completed sync is observable.
 - Readiness also fails when the last successful flush is older than three
   intervals, so a write stuck on a stalled volume surfaces; before, only
   completed failures counted. `/metrics` no longer waits on a flush in

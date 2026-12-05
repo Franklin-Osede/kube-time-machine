@@ -42,9 +42,12 @@ type Snapshotter struct {
 	flushFull  atomic.Int64
 	flushDelta atomic.Int64
 
-	healthMu            sync.RWMutex
-	lastFlushAttempt    time.Time
-	lastFlushSuccess    time.Time
+	healthMu         sync.RWMutex
+	lastFlushAttempt time.Time
+	lastFlushSuccess time.Time
+	// lastSuccessStarted is when the last successful flush began, so its
+	// buffer read came no earlier.
+	lastSuccessStarted  time.Time
 	lastFlushErr        error
 	consecutiveFailures int
 }
@@ -175,7 +178,16 @@ func (s *Snapshotter) FlushHealthy(maxFailures int, maxAge time.Duration) bool {
 	return maxAge <= 0 || s.now().Sub(health.LastSuccess) <= maxAge
 }
 
-func (s *Snapshotter) recordFlushOutcome(err error) {
+// FlushedSince reports whether a flush recorded by Run that began at or
+// after t has succeeded, so its snapshot holds whatever the buffer had at t.
+// True for a zero t once any flush has succeeded.
+func (s *Snapshotter) FlushedSince(t time.Time) bool {
+	s.healthMu.RLock()
+	defer s.healthMu.RUnlock()
+	return !s.lastSuccessStarted.IsZero() && !s.lastSuccessStarted.Before(t)
+}
+
+func (s *Snapshotter) recordFlushOutcome(started time.Time, err error) {
 	now := s.now()
 	s.healthMu.Lock()
 	defer s.healthMu.Unlock()
@@ -186,6 +198,7 @@ func (s *Snapshotter) recordFlushOutcome(err error) {
 		return
 	}
 	s.lastFlushSuccess = now
+	s.lastSuccessStarted = started
 	s.consecutiveFailures = 0
 }
 
@@ -315,12 +328,15 @@ func (s *Snapshotter) Run(ctx context.Context, ready <-chan struct{}) error {
 	doFlush := func(reason string) {
 		// GC first, so a full volume can free space for this flush.
 		s.gc(ctx)
+		// Wall time, not s.now: it is compared with watch catch-up times,
+		// and s.now may be a test clock that only shapes snapshot IDs.
+		started := time.Now()
 		if _, err := s.Flush(ctx); err != nil {
-			s.recordFlushOutcome(err)
+			s.recordFlushOutcome(started, err)
 			slog.Error("snapshotter: flush failed", "err", err, "reason", reason)
 			return
 		}
-		s.recordFlushOutcome(nil)
+		s.recordFlushOutcome(started, nil)
 	}
 
 	// Prove storage is writable before readiness can become true.

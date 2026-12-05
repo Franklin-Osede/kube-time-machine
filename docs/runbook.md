@@ -53,7 +53,7 @@ A slow initial list can delay readiness. If the logs show no `forbidden` errors 
 
 A watch that already runs keeps working after its RBAC is removed, until client-go renews it (every 5 to 10 minutes). From then on every list and watch fails, and the informer keeps serving its last cache. Flushes still succeed, but they write that stale state as if it were the cluster. Once list and watch calls have kept failing for a minute with none succeeding, readiness returns 503 and `ktm_watch_healthy` drops to 0. The logs show `agent: watch failing; recording is stale until it recovers` and client-go's `Failed to watch ... forbidden`.
 
-_Resolution:_ restore RBAC as above. The next successful list brings the cache up to date, the logs show `agent: watch recovered`, and readiness returns. Snapshots written during the outage are stale: a change made in that window appears in the first snapshot after recovery, timestamped then.
+_Resolution:_ restore RBAC as above. After an outage the agent always relists rather than resuming the old watch. Readiness returns only once the relisted state has reached the in-memory buffer (the logs show `agent: watch recovered; the buffer holds the relisted state`) and a flush taken after that has succeeded, so it can take up to one flush interval. Snapshots written during the outage are stale: a change made in that window appears in the first snapshot after recovery, timestamped then.
 
 **Alternative cause — snapshot writes are failing or stuck**
 
