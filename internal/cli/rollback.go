@@ -191,11 +191,11 @@ func rollbackDeployment(
 		}
 		return fmt.Errorf("update Deployment %s: %w", keyString(target), err)
 	}
-	if replicasNote != "" {
-		fmt.Fprintf(out, "rollback applied: %s now matches snapshot, except replicas (kept live)\n", keyString(target))
-		return nil
-	}
-	fmt.Fprintf(out, "rollback applied: %s now matches snapshot\n", keyString(target))
+	// The API server accepted the object shown in the preview; that is all
+	// ktm verified. Admission webhooks may have changed it, and the rollout
+	// itself is the Deployment controller's to finish.
+	fmt.Fprintf(out, "rollback applied: Kubernetes accepted the update to %s. Follow the rollout with `kubectl rollout status deployment/%s -n %s`.\n",
+		keyString(target), target.Name, target.Namespace)
 	return nil
 }
 
@@ -277,7 +277,9 @@ func rollbackConfigMap(
 		}
 		return fmt.Errorf("update ConfigMap %s: %w", keyString(target), err)
 	}
-	fmt.Fprintf(out, "rollback applied: %s now matches snapshot\n", keyString(target))
+	// Accepted, not verified: admission webhooks may have changed it, and
+	// pods that mount it pick the change up on their own schedule.
+	fmt.Fprintf(out, "rollback applied: Kubernetes accepted the update to %s.\n", keyString(target))
 	return nil
 }
 

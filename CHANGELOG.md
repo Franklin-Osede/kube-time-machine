@@ -14,6 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A successful `ktm rollback` says Kubernetes accepted the update, instead of
+  claiming the resource now matches the snapshot: admission webhooks can
+  change the object, and a Deployment still has to roll out.
 - `ktm rollback` keeps a Deployment's live `spec.replicas` instead of restoring
   the recorded count, which could cut capacity mid-incident, for example
   undoing an HPA scale-up. It prints a note when the counts differ

@@ -112,8 +112,10 @@ func TestRollbackDeployment_HappyPath_UsesPreviewRV(t *testing.T) {
 	if got.Spec.Template.Spec.Containers[0].Image != "nginx:1.25" {
 		t.Errorf("cluster image after rollback: want nginx:1.25, got %q", got.Spec.Template.Spec.Containers[0].Image)
 	}
-	if !strings.Contains(out.String(), "rollback applied") {
-		t.Errorf("expected success message, got:\n%s", out.String())
+	// ktm saw the API server accept the update, nothing more; the message
+	// must not claim the cluster now matches the snapshot.
+	if msg := out.String(); !strings.Contains(msg, "Kubernetes accepted the update") || strings.Contains(msg, "matches snapshot") {
+		t.Errorf("success message overclaims or is missing, got:\n%s", msg)
 	}
 }
 
