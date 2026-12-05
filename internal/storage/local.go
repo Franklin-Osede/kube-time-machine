@@ -280,7 +280,75 @@ func (l *Local) loadIndex() error {
 		}
 		return l.reconcileDeletions()
 	}
+	if err := l.recoverUnindexed(); err != nil {
+		return err
+	}
 	return l.reconcileDeletions()
+}
+
+// recoverUnindexed adds committed snapshots that a valid index omits. A crash
+// after writeSnapshot commits meta.json but before appendIndex leaves exactly
+// that: the snapshot is complete on disk, yet List, blame and GC never see
+// it, while a rebuilt index would. A staged deletion cannot come back this
+// way: Delete moves the directory out of snapshots/ before it commits.
+//
+// Only names missing from the index are read, so a healthy open costs one
+// directory listing. Like reconcileDeletions it runs before the store is
+// shared, and a read-only store repairs in memory only.
+func (l *Local) recoverUnindexed() error {
+	dir := filepath.Join(l.root, snapshotsDirName)
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	indexed := make(map[types.SnapshotID]bool, len(l.index))
+	for _, m := range l.index {
+		indexed[m.ID] = true
+	}
+	var found []types.SnapshotMeta
+	for _, e := range entries {
+		if !e.IsDir() || indexed[types.SnapshotID(e.Name())] {
+			continue
+		}
+		if meta, ok := committedMeta(dir, e.Name()); ok {
+			found = append(found, meta)
+		}
+	}
+	if len(found) == 0 {
+		return nil
+	}
+	l.index = append(l.index, found...)
+	sort.SliceStable(l.index, func(i, j int) bool {
+		return l.index[i].Timestamp.Before(l.index[j].Timestamp)
+	})
+	slog.Warn("storage: index.json omitted committed snapshots; recovered them", "count", len(found))
+	if l.readOnly {
+		return nil
+	}
+	// Best-effort, as in rebuildIndex: the next open recovers them again.
+	if err := l.writeIndexLocked(); err != nil {
+		slog.Warn("storage: persist recovered index entries", "err", err)
+	}
+	return nil
+}
+
+// committedMeta returns the meta of the snapshot directory name under dir
+// when it is a complete write: a readable meta.json whose ID is the
+// directory's name, and a readable payload. meta.json is written last, so
+// anything less is an interrupted write.
+func committedMeta(dir, name string) (types.SnapshotMeta, bool) {
+	snapDir := filepath.Join(dir, name)
+	var meta types.SnapshotMeta
+	if err := readJSON(filepath.Join(snapDir, metaFileName), &meta); err != nil {
+		return types.SnapshotMeta{}, false
+	}
+	if string(meta.ID) != name || !snapshotPayloadPresent(snapDir, meta) {
+		return types.SnapshotMeta{}, false
+	}
+	return meta, true
 }
 
 // reconcileDeletions completes deletions staged under .deleting/ but never
@@ -354,18 +422,9 @@ func (l *Local) rebuildIndex() error {
 		if !e.IsDir() {
 			continue
 		}
-		snapDir := filepath.Join(dir, e.Name())
-		var meta types.SnapshotMeta
-		if err := readJSON(filepath.Join(snapDir, metaFileName), &meta); err != nil {
-			continue
+		if meta, ok := committedMeta(dir, e.Name()); ok {
+			rebuilt = append(rebuilt, meta)
 		}
-		if string(meta.ID) != e.Name() {
-			continue // not a trustworthy snapshot
-		}
-		if !snapshotPayloadPresent(snapDir, meta) {
-			continue
-		}
-		rebuilt = append(rebuilt, meta)
 	}
 	sort.SliceStable(rebuilt, func(i, j int) bool {
 		return rebuilt[i].Timestamp.Before(rebuilt[j].Timestamp)
@@ -402,7 +461,8 @@ func (l *Local) PutFull(_ context.Context, ts time.Time, snap delta.Snapshot) (t
 	}
 	result, err := l.appendIndex(meta)
 	if err != nil {
-		// Remove the directory so rebuildIndex cannot later accept an orphan.
+		// Remove the directory: the flush reported failure, so a later open
+		// must not adopt it as a snapshot.
 		_ = os.RemoveAll(filepath.Join(l.root, snapshotsDirName, string(meta.ID)))
 		return types.SnapshotMeta{}, err
 	}

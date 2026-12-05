@@ -39,9 +39,9 @@ Items move to issues or the CHANGELOG as they are picked up.
       `PrevID`, so after a clock step back `ktm blame` can show rows out of
       causal order (each row's state is still correct). Ordering by run would
       need a format change and an ADR.
-- [ ] Reconcile committed snapshot directories missing from a valid index. GC
-      cannot collect an unindexed delta or protect its base. A later rebuild
-      can expose a delta whose base has already expired.
+- [ ] Directories left by a write interrupted before `meta.json` are never
+      indexed and never removed, so they leak disk space. Decide whether the
+      writer may delete them at open.
 - [ ] If `atomicWriteJSON` fails after its rename (the parent-directory
       fsync), `appendIndex` reports failure although `index.json` already
       lists the new ID, and `PutFull`/`PutDelta` remove the directory. The

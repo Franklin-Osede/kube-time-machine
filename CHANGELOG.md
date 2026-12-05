@@ -24,6 +24,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Opening a store recovers committed snapshots that `index.json` omits, as a
+  crash between writing a snapshot and updating the index leaves. Before,
+  such a snapshot was hidden from `list`, `blame` and retention, which could
+  delete its base, yet reappeared in any copy whose index was rebuilt. The
+  agent persists the repair; the CLI repairs in memory only.
 - `ktm blame` follows each delta's `PrevID`. After a clock step back across
   an agent restart it applied the old run's last delta to the new run's full
   snapshot, and could report a state no snapshot has or miss a change that
