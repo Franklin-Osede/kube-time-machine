@@ -960,3 +960,44 @@ func TestRollbackCreate_RefusesOwnersAndFinalizers(t *testing.T) {
 		})
 	}
 }
+
+// Replicas belong to whoever scales the Deployment now (an HPA, an operator
+// under load), not to the snapshot. Restoring the recorded count can cut
+// capacity mid-incident, so rollback keeps the live value, like
+// `kubectl rollout undo`, and says so.
+func TestRollbackDeployment_KeepsLiveReplicas(t *testing.T) {
+	int32p := func(n int32) *int32 { return &n }
+	live := makeDeployment("api", "nginx:1.27", "100")
+	live.Spec.Replicas = int32p(4)
+	client := fake.NewSimpleClientset(live)
+
+	recorded := makeDeployment("api", "nginx:1.25", "")
+	recorded.Spec.Replicas = int32p(1)
+	payload, err := json.Marshal(recorded)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	target := key("Deployment", "default", "api")
+	if err := rollbackDeployment(context.Background(), &out, strings.NewReader(""), client, target, payload, true, false); err != nil {
+		t.Fatalf("rollbackDeployment: %v", err)
+	}
+
+	got, err := client.AppsV1().Deployments("default").Get(context.Background(), "api", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Spec.Replicas == nil || *got.Spec.Replicas != 4 {
+		t.Errorf("replicas after rollback = %v, want the live 4", got.Spec.Replicas)
+	}
+	if img := got.Spec.Template.Spec.Containers[0].Image; img != "nginx:1.25" {
+		t.Errorf("image after rollback = %q, want nginx:1.25", img)
+	}
+	if strings.Contains(out.String(), `"replicas"`) {
+		t.Errorf("preview shows a replicas change that is not written:\n%s", out.String())
+	}
+	if !strings.Contains(out.String(), "keeping the live replicas (4); the snapshot had 1") {
+		t.Errorf("output does not say the recorded replicas were not restored:\n%s", out.String())
+	}
+}

@@ -47,6 +47,8 @@ func newRollbackCmd(opts *Options) *cobra.Command {
 			"If the resource no longer exists, rollback stops rather than recreating it:\n" +
 			"a deliberate deletion must not be silently undone. Pass --allow-create to\n" +
 			"opt into recreation.\n\n" +
+			"A Deployment keeps its live replica count: scaling done since the snapshot,\n" +
+			"by an HPA or by hand, is not undone.\n\n" +
 			"Supported kinds: Deployment, ConfigMap.",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -157,6 +159,7 @@ func rollbackDeployment(
 		return fmt.Errorf("unmarshal target Deployment payload: %w", err)
 	}
 	prepareForWrite(&targetDep.ObjectMeta, &live.ObjectMeta)
+	replicasNote := keepLiveReplicas(&targetDep, live)
 
 	// The preview renders the object that will be written, so what the user
 	// confirms is what the Update sends. Both sides go through the recorder's
@@ -170,6 +173,9 @@ func rollbackDeployment(
 	_, afterBytes, err := agent.MarshalDeployment(&targetDep)
 	if err != nil {
 		return fmt.Errorf("render preview for %s: %w", keyString(target), err)
+	}
+	if replicasNote != "" {
+		fmt.Fprintln(out, replicasNote)
 	}
 	if err := showPreviewAndConfirm(out, in, target, beforeBytes, afterBytes, autoYes); err != nil {
 		return err
@@ -185,8 +191,37 @@ func rollbackDeployment(
 		}
 		return fmt.Errorf("update Deployment %s: %w", keyString(target), err)
 	}
+	if replicasNote != "" {
+		fmt.Fprintf(out, "rollback applied: %s now matches snapshot, except replicas (kept live)\n", keyString(target))
+		return nil
+	}
 	fmt.Fprintf(out, "rollback applied: %s now matches snapshot\n", keyString(target))
 	return nil
+}
+
+// keepLiveReplicas gives target the live replica count and returns a note
+// for the user when the snapshot recorded a different one.
+//
+// Replicas belong to whatever scales the Deployment now: an HPA, or an
+// operator adding capacity under load. Restoring a recorded count could cut
+// capacity in the middle of an incident, and `kubectl rollout undo`, which
+// users compare rollback with, leaves replicas alone too. Only Update keeps
+// them; Create has no live object and uses the snapshot's.
+func keepLiveReplicas(target, live *appsv1.Deployment) string {
+	recorded, current := replicasOrDefault(target.Spec.Replicas), replicasOrDefault(live.Spec.Replicas)
+	target.Spec.Replicas = live.Spec.Replicas
+	if recorded == current {
+		return ""
+	}
+	return fmt.Sprintf("note: keeping the live replicas (%d); the snapshot had %d. Scale separately if you need the recorded count.\n", current, recorded)
+}
+
+// replicasOrDefault applies the API server's default of 1 to an unset count.
+func replicasOrDefault(r *int32) int32 {
+	if r == nil {
+		return 1
+	}
+	return *r
 }
 
 func rollbackConfigMap(

@@ -190,6 +190,7 @@ Rollback safety checks:
 | Declined or unanswered prompt | Writes nothing and exits non-zero. Only `y` or `yes` on stdin confirms; empty or closed stdin aborts, so scripts pass `--yes` |
 | Unrecorded annotations | Keeps their live values instead of deleting them; never writes KTM's own `ktm.io/` annotations |
 | Owners and finalizers | Update keeps the live `ownerReferences` and `finalizers`; `--allow-create` refuses a snapshot that has either |
+| Replica count | A Deployment Update keeps the live `spec.replicas`, so an HPA's or an operator's scaling is not undone; the CLI says so when the snapshot had a different count |
 
 ## How it compares
 

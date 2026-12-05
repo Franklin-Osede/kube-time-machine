@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `ktm rollback` keeps a Deployment's live `spec.replicas` instead of restoring
+  the recorded count, which could cut capacity mid-incident, for example
+  undoing an HPA scale-up. It prints a note when the counts differ
+  (ADR-0006 amendment).
 - The chart schema refuses `rbac.extraRules` entries with a wildcard API group
   or resource, or with `secrets`. Such a rule let the agent's service account
   read Secrets, which the agent never records.
