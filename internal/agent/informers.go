@@ -25,7 +25,8 @@ type Informers struct {
 	// The handlers' own sync state, not the informers': an informer reports
 	// synced once its store holds the initial list, before its handlers have
 	// delivered those objects to the buffer.
-	synced []cache.InformerSynced
+	synced  []cache.InformerSynced
+	watches []*watchHealth
 }
 
 // NewInformers constructs Informers wired to buf. A resync of 0 disables
@@ -58,7 +59,30 @@ func NewInformers(client kubernetes.Interface, buf *Buffer, resync time.Duration
 		panic(fmt.Errorf("agent: register ConfigMap handler: %w", err))
 	}
 	in.synced = []cache.InformerSynced{depReg.HasSynced, cmReg.HasSynced}
+	for name, inf := range map[string]cache.SharedIndexInformer{"deployments": in.deployInf, "configmaps": in.cmInf} {
+		w := newWatchHealth(name, inf.LastSyncResourceVersion)
+		if err := w.register(inf); err != nil {
+			panic(fmt.Errorf("agent: register %s watch error handler: %w", name, err))
+		}
+		in.watches = append(in.watches, w)
+	}
 	return in
+}
+
+// WithWatchErrorTolerance sets how long list/watch errors may persist before
+// WatchHealthy reports false. The default is DefaultWatchErrorTolerance.
+func (i *Informers) WithWatchErrorTolerance(d time.Duration) *Informers {
+	for _, w := range i.watches {
+		w.setTolerance(d)
+	}
+	return i
+}
+
+// WatchHealthy reports whether both watches still deliver the cluster's
+// changes. It turns false once list/watch errors persist past the tolerance
+// with no successful sync, and true again after one; see watchHealth.
+func (i *Informers) WatchHealthy() bool {
+	return allHealthy(i.watches)
 }
 
 // Start runs the informers and blocks until ctx is cancelled, returning

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Franklin-Osede/kube-time-machine/internal/delta"
@@ -31,12 +32,15 @@ type Snapshotter struct {
 	retainDays        int
 	now               func() time.Time
 
-	mu         sync.Mutex
-	prevState  delta.Snapshot
-	prevID     types.SnapshotID
-	flushNum   int
-	flushFull  int
-	flushDelta int
+	mu        sync.Mutex
+	prevState delta.Snapshot
+	prevID    types.SnapshotID
+	flushNum  int
+
+	// Atomic, not under mu: a flush stuck on a stalled disk holds mu, and
+	// /metrics must still answer.
+	flushFull  atomic.Int64
+	flushDelta atomic.Int64
 
 	healthMu            sync.RWMutex
 	lastFlushAttempt    time.Time
@@ -120,7 +124,7 @@ func (s *Snapshotter) Flush(ctx context.Context) (types.SnapshotMeta, error) {
 		s.prevState = curr
 		s.prevID = meta.ID
 		s.flushNum++
-		s.flushFull++
+		s.flushFull.Add(1)
 		return meta, nil
 	}
 
@@ -132,16 +136,14 @@ func (s *Snapshotter) Flush(ctx context.Context) (types.SnapshotMeta, error) {
 	s.prevState = curr
 	s.prevID = meta.ID
 	s.flushNum++
-	s.flushDelta++
+	s.flushDelta.Add(1)
 	return meta, nil
 }
 
 // FlushCounts returns the number of successful full and delta flushes since
-// the agent started. Safe to call concurrently with Flush and Run.
+// the agent started. It does not block on a flush in progress.
 func (s *Snapshotter) FlushCounts() (full, delta int) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.flushFull, s.flushDelta
+	return int(s.flushFull.Load()), int(s.flushDelta.Load())
 }
 
 // FlushHealth returns the latest persistence outcome recorded by Run. Direct
@@ -158,13 +160,19 @@ func (s *Snapshotter) FlushHealth() FlushHealth {
 }
 
 // FlushHealthy reports whether the scheduled recording loop has persisted at
-// least one snapshot and has fewer than maxFailures consecutive failures.
-func (s *Snapshotter) FlushHealthy(maxFailures int) bool {
+// least one snapshot, has fewer than maxFailures consecutive failures, and,
+// when maxAge > 0, succeeded within maxAge. The age bound catches a flush
+// that never returns, such as one blocked on a stalled volume: it records no
+// failure, so the failure count alone would stay healthy forever.
+func (s *Snapshotter) FlushHealthy(maxFailures int, maxAge time.Duration) bool {
 	if maxFailures < 1 {
 		maxFailures = 1
 	}
 	health := s.FlushHealth()
-	return !health.LastSuccess.IsZero() && health.ConsecutiveFailures < maxFailures
+	if health.LastSuccess.IsZero() || health.ConsecutiveFailures >= maxFailures {
+		return false
+	}
+	return maxAge <= 0 || s.now().Sub(health.LastSuccess) <= maxAge
 }
 
 func (s *Snapshotter) recordFlushOutcome(err error) {

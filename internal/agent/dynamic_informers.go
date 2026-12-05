@@ -33,6 +33,10 @@ type DynamicInformers struct {
 	excludeNS   map[string]struct{}
 	ready       chan struct{}
 	syncTimeout time.Duration
+
+	watchMu        sync.Mutex
+	watches        []*watchHealth
+	watchTolerance time.Duration
 }
 
 // NewDynamicInformers constructs a DynamicInformers watching gvrs.
@@ -74,6 +78,28 @@ func (d *DynamicInformers) WithSyncTimeout(timeout time.Duration) *DynamicInform
 	return d
 }
 
+// WithWatchErrorTolerance sets how long list/watch errors may persist before
+// WatchHealthy reports false. Call it before Start.
+func (d *DynamicInformers) WithWatchErrorTolerance(t time.Duration) *DynamicInformers {
+	d.watchTolerance = t
+	return d
+}
+
+func (d *DynamicInformers) tolerance() time.Duration {
+	if d.watchTolerance > 0 {
+		return d.watchTolerance
+	}
+	return DefaultWatchErrorTolerance
+}
+
+// WatchHealthy reports whether every dynamic watch still delivers the
+// cluster's changes; see Informers.WatchHealthy. True with no GVRs.
+func (d *DynamicInformers) WatchHealthy() bool {
+	d.watchMu.Lock()
+	defer d.watchMu.Unlock()
+	return allHealthy(d.watches)
+}
+
 // Start runs the informers and blocks until ctx is cancelled, returning
 // ctx.Err(), or returns an error if the initial sync times out.
 func (d *DynamicInformers) Start(ctx context.Context) error {
@@ -94,6 +120,14 @@ func (d *DynamicInformers) Start(ctx context.Context) error {
 				d.handleDelete(obj, gvrCopy)
 			},
 		}
+		w := newWatchHealth(gvr.String(), inf.LastSyncResourceVersion)
+		w.setTolerance(d.tolerance())
+		if err := w.register(inf); err != nil {
+			return fmt.Errorf("agent: dynamic: register watch error handler for %s: %w", gvr.Resource, err)
+		}
+		d.watchMu.Lock()
+		d.watches = append(d.watches, w)
+		d.watchMu.Unlock()
 		reg, err := inf.AddEventHandler(handler)
 		if err != nil {
 			return fmt.Errorf("agent: dynamic: register handler for %s: %w", gvr.Resource, err)

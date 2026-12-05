@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `/metrics` exposes `ktm_last_flush_success_timestamp_seconds` and
+  `ktm_watch_healthy`.
+
 ### Changed
 
 - The chart schema refuses `rbac.extraRules` entries with a wildcard API group
@@ -15,6 +20,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Readiness now fails when the agent stops receiving changes. Before, an agent
+  whose watches were forbidden mid-run (for example, a deleted
+  ClusterRoleBinding) stayed Ready and kept writing its stale cache as new
+  snapshots, so the history claimed a state the cluster no longer had.
+  Readiness now returns 503 once list/watch errors persist for a minute with
+  no successful sync, and recovers after the next successful relist.
+- Readiness also fails when the last successful flush is older than three
+  intervals, so a write stuck on a stalled volume surfaces; before, only
+  completed failures counted. `/metrics` no longer waits on a flush in
+  progress.
 - The install commands in the README and `docs/install.md` stop when a
   download fails, a binary's checksum entry is missing or repeated, or a
   checksum does not match. Before, the binaries were moved into place and made

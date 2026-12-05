@@ -128,10 +128,9 @@ func run() error {
 	g, gctx := errgroup.WithContext(ctx)
 	g.Go(func() error { return inf.Start(gctx) })
 	g.Go(func() error { return dynInf.Start(gctx) })
-	healthSrv := health.New(*healthAddr, func() bool {
-		return health.Ready(allReady) && snap.FlushHealthy(3)
-	}).
-		WithMetrics(func() string { return agentMetrics(buf, snap) })
+	watchHealthy := []func() bool{inf.WatchHealthy, dynInf.WatchHealthy}
+	healthSrv := health.New(*healthAddr, readiness(allReady, watchHealthy, snap, maxFlushAge(*interval))).
+		WithMetrics(func() string { return agentMetrics(buf, snap, watchHealthy) })
 	g.Go(func() error { return healthSrv.Run(gctx) })
 	g.Go(func() error { return snap.Run(gctx, allReady) })
 
@@ -144,6 +143,28 @@ func run() error {
 	slog.Info("ktm-agent: stopped cleanly")
 	return nil
 }
+
+// readiness is the /readyz check. Ready means the history is current: the
+// caches synced, every watch still delivers changes, and a flush succeeded
+// recently. Synced caches and successful flushes alone are not enough: with
+// its watch forbidden, an informer keeps serving its last cache, and the
+// agent keeps writing that stale state as if it were the cluster.
+func readiness(synced <-chan struct{}, watches []func() bool, snap *agent.Snapshotter, maxAge time.Duration) func() bool {
+	return func() bool {
+		ok := health.Ready(synced)
+		for _, healthy := range watches {
+			// Every check runs, so each tracker notices its own recovery.
+			if !healthy() {
+				ok = false
+			}
+		}
+		return snap.FlushHealthy(3, maxAge) && ok
+	}
+}
+
+// maxFlushAge is how old the last successful flush may be before readiness
+// fails: three missed intervals, the same allowance as three failed flushes.
+func maxFlushAge(interval time.Duration) time.Duration { return 3 * interval }
 
 // flusher is the part of *agent.Snapshotter that finalFlush needs.
 type flusher interface {
@@ -191,7 +212,7 @@ func validateConfig(interval time.Duration, fullEvery, burstThreshold, retainDay
 
 // agentMetrics renders the /metrics page in Prometheus text format,
 // sampled fresh on every request.
-func agentMetrics(buf *agent.Buffer, snap *agent.Snapshotter) string {
+func agentMetrics(buf *agent.Buffer, snap *agent.Snapshotter, watches []func() bool) string {
 	var b strings.Builder
 	entries := buf.Len()
 	pending := buf.PendingChanges()
@@ -208,7 +229,25 @@ func agentMetrics(buf *agent.Buffer, snap *agent.Snapshotter) string {
 	b.WriteString("# HELP ktm_flushes_total Total number of successful snapshot flushes since startup.\n")
 	b.WriteString("# TYPE ktm_flushes_total counter\n")
 	fmt.Fprintf(&b, "ktm_flushes_total{kind=\"full\"} %d\n", flushFull)
-	fmt.Fprintf(&b, "ktm_flushes_total{kind=\"delta\"} %d\n", flushDelta)
+	fmt.Fprintf(&b, "ktm_flushes_total{kind=\"delta\"} %d\n\n", flushDelta)
+
+	var lastSuccess float64
+	if t := snap.FlushHealth().LastSuccess; !t.IsZero() {
+		lastSuccess = float64(t.UnixMilli()) / 1000
+	}
+	b.WriteString("# HELP ktm_last_flush_success_timestamp_seconds Unix time of the last successful scheduled flush; 0 before the first.\n")
+	b.WriteString("# TYPE ktm_last_flush_success_timestamp_seconds gauge\n")
+	fmt.Fprintf(&b, "ktm_last_flush_success_timestamp_seconds %.3f\n\n", lastSuccess)
+
+	watchOK := 1
+	for _, healthy := range watches {
+		if !healthy() {
+			watchOK = 0
+		}
+	}
+	b.WriteString("# HELP ktm_watch_healthy 1 while every watch delivers changes; 0 once list/watch errors persist, when new snapshots repeat stale state.\n")
+	b.WriteString("# TYPE ktm_watch_healthy gauge\n")
+	fmt.Fprintf(&b, "ktm_watch_healthy %d\n", watchOK)
 
 	return b.String()
 }
