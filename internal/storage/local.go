@@ -317,6 +317,7 @@ func (l *Local) recoverUnindexed() error {
 			found = append(found, meta)
 		}
 	}
+	found = reconstructable(l.index, found)
 	if len(found) == 0 {
 		return nil
 	}
@@ -333,6 +334,38 @@ func (l *Local) recoverUnindexed() error {
 		slog.Warn("storage: persist recovered index entries", "err", err)
 	}
 	return nil
+}
+
+// reconstructable returns the candidates whose PrevID chain reaches a full
+// snapshot through indexed or candidate snapshots. An unindexed delta is
+// invisible to GC, which can delete its base; adopting it would list a
+// snapshot nobody can reconstruct (invariant 7).
+func reconstructable(indexed, candidates []types.SnapshotMeta) []types.SnapshotMeta {
+	byID := make(map[types.SnapshotID]types.SnapshotMeta, len(indexed)+len(candidates))
+	for _, m := range indexed {
+		byID[m.ID] = m
+	}
+	for _, m := range candidates {
+		byID[m.ID] = m
+	}
+	var out []types.SnapshotMeta
+	for _, m := range candidates {
+		cur, seen := m, map[types.SnapshotID]bool{}
+		for cur.Kind == types.KindDelta && !seen[cur.ID] {
+			seen[cur.ID] = true
+			next, ok := byID[cur.PrevID]
+			if !ok {
+				break
+			}
+			cur = next
+		}
+		if cur.Kind == types.KindFull {
+			out = append(out, m)
+		} else {
+			slog.Warn("storage: not recovering unindexed snapshot; its delta chain is broken", "id", m.ID)
+		}
+	}
+	return out
 }
 
 // committedMeta returns the meta of the snapshot directory name under dir

@@ -1129,7 +1129,7 @@ func TestInvalidFormatMarkerIsRefused(t *testing.T) {
 // leaves a valid index that omits it. Hidden from List, it was invisible to
 // blame and GC (which could then delete its base), yet reappeared in any copy
 // whose index was rebuilt. Opening the store must list it again; incomplete
-// directories stay out.
+// directories and snapshots that cannot be reconstructed stay out.
 func TestOpenRecoversCommittedSnapshotsMissingFromIndex(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
@@ -1174,6 +1174,20 @@ func TestOpenRecoversCommittedSnapshotsMissingFromIndex(t *testing.T) {
 	wrong, _ := json.Marshal(types.SnapshotMeta{ID: "20260520T999999999Z", Kind: types.KindDelta})
 	for name, body := range map[string][]byte{"meta.json": wrong, "delta.json": []byte(`{}`)} {
 		if err := os.WriteFile(filepath.Join(mismatched, name), body, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// A committed delta whose base is gone (GC deleted it while the delta
+	// was unindexed) cannot be reconstructed, so recovering it would break
+	// the guarantee that every listed snapshot is.
+	broken := filepath.Join(root, "snapshots", "20260520T102000000Z")
+	if err := os.MkdirAll(broken, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	brokenMeta, _ := json.Marshal(types.SnapshotMeta{ID: "20260520T102000000Z", Kind: types.KindDelta, PrevID: "20260520T090000000Z", Timestamp: at(2026, 5, 20, 10, 20, 0, 0)})
+	for name, body := range map[string][]byte{"meta.json": brokenMeta, "delta.json": []byte(`{}`)} {
+		if err := os.WriteFile(filepath.Join(broken, name), body, 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
