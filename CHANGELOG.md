@@ -29,10 +29,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   such a snapshot was hidden from `list`, `blame` and retention, which could
   delete its base, yet reappeared in any copy whose index was rebuilt. The
   agent persists the repair; the CLI repairs in memory only.
-- `ktm blame` follows each delta's `PrevID`. After a clock step back across
-  an agent restart it applied the old run's last delta to the new run's full
-  snapshot, and could report a state no snapshot has or miss a change that
-  `ktm snapshot show` reconstructs.
+- `ktm blame` walks each delta after the snapshot it was built on and judges
+  its operation against that snapshot. After a clock step back across an
+  agent restart it applied the old run's last delta to the new run's full
+  snapshot, and labelled changes by timestamp neighbour, so it could report a
+  state no snapshot has, or CREATED and MODIFIED the wrong way round. A full
+  snapshot stamped earlier than a snapshot walked before it is marked `?`; a
+  step back past the start of the previous run is not detected.
+- `ktm blame` reads every delta on the chain, including ones that touch only
+  other kinds. It used to walk past an unreadable one and exit cleanly while
+  `ktm snapshot show` failed on every snapshot built on it.
 - `ktm blame` no longer fails outright when one snapshot cannot be read. It
   prints the rest of the timeline, names the skipped snapshots and exits
   non-zero.

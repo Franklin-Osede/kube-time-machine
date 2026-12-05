@@ -55,12 +55,14 @@ That makes the history sampled, not a log of every write:
 - `blame` shows which field managers had touched the resource at each
   snapshot. That is evidence of who was involved, not proof of who made a
   given change.
-- `blame` lists snapshots in timestamp order, and each row's state is what
-  `ktm snapshot show` reconstructs for that snapshot. If the node clock steps
-  back across an agent restart, timestamp order is not the order the changes
-  happened, so the rows can be out of order, but none reports a state the
-  history does not contain. A snapshot that cannot be read is left out and
-  named, and the command exits non-zero.
+- `blame` walks each delta after the snapshot it was built on, and each
+  row's state is what `ktm snapshot show` reconstructs for that snapshot. A
+  full snapshot does not record what came before it, so if the node clock
+  steps back across an agent restart, `blame` marks that row `?`: its order
+  against the row above is unknown. A step back past the start of the
+  previous run is not detected, and rows can then be out of order unmarked.
+  A snapshot that cannot be read is left out and named, and the command
+  exits non-zero.
 
 ## Prerequisites
 

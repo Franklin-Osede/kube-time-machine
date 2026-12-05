@@ -35,6 +35,10 @@ type blameEntry struct {
 	// manager owning any field, so it cannot say which one made this change.
 	Managers   string
 	SnapshotID types.SnapshotID
+	// Uncertain marks a row whose order against the row before it is not
+	// known: the clock went backwards, or the snapshot it was built on is
+	// not listed. Its state is still the snapshot's.
+	Uncertain bool
 }
 
 func newBlameCmd(opts *Options) *cobra.Command {
@@ -44,10 +48,13 @@ func newBlameCmd(opts *Options) *cobra.Command {
 		Use:   "blame <kind>/<namespace>/<name>",
 		Short: "Show the timeline of changes for one resource",
 		Long: "blame walks the snapshot history forward and reports every point in time at\n" +
-			"which the target resource was created, modified, or removed. Unlike a naive\n" +
-			"scan of delta `removed` entries, this algorithm reconstructs the full snapshot\n" +
-			"state at each step and compares against the previous step — which is the only\n" +
-			"way to detect deletes that happen to land on a full-snapshot tick.\n\n" +
+			"which the target resource was created, modified, or removed. It reconstructs\n" +
+			"the state at each snapshot and compares it with the snapshot before it, which\n" +
+			"also catches deletes that land on a full-snapshot tick. A delta is compared\n" +
+			"with the snapshot it was built on. A full snapshot does not record what came\n" +
+			"before it, so a full stamped earlier than a snapshot walked before it is\n" +
+			"marked ?. A clock that steps back past the whole earlier run is not detected.\n\n" +
+			"Snapshots that cannot be read are left out and named, and blame exits non-zero.\n\n" +
 			"--namespace only fills in the namespace when the argument leaves it\n" +
 			"empty (Kind//Name); a namespace in the argument always wins.\n\n" +
 			"The MANAGERS column lists the Kubernetes field managers observed on the\n" +
@@ -90,6 +97,7 @@ func runBlame(out io.Writer, storageDir string, target delta.Key, namespace stri
 	}
 
 	if len(entries) > 0 {
+		uncertain := false
 		w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
 		fmt.Fprintln(w, "TIME\tOP\tMANAGERS\tSNAPSHOT")
 		for _, e := range entries {
@@ -97,10 +105,18 @@ func runBlame(out io.Writer, storageDir string, target delta.Key, namespace stri
 			if managers == "" {
 				managers = "-"
 			}
-			fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", e.Time.Format(time.RFC3339), e.Op, managers, e.SnapshotID)
+			op := string(e.Op)
+			if e.Uncertain {
+				op += "?"
+				uncertain = true
+			}
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", e.Time.Format(time.RFC3339), op, managers, e.SnapshotID)
 		}
 		if err := w.Flush(); err != nil {
 			return err
+		}
+		if uncertain {
+			fmt.Fprintln(out, "\n?: the order of this row against the one above is not known (the agent's clock went backwards, or the snapshot it builds on is not listed). Its state is still that snapshot's.")
 		}
 	}
 	if len(skipped) > 0 {
@@ -118,18 +134,17 @@ func joinIDs(ids []types.SnapshotID) string {
 	return strings.Join(parts, ", ")
 }
 
-// computeBlame walks the history in Store.List order and emits an entry
-// whenever the target appears, changes or disappears. It returns the IDs of
-// snapshots it could not read; they are left out rather than ending the walk.
+// computeBlame walks the history in chain order and emits an entry whenever
+// the target appears, changes or disappears. It returns the IDs of snapshots
+// it could not read; they are left out rather than ending the walk.
 //
-// Every row's state is the state reconstruct gives for that snapshot. A delta
-// is applied to the running state only when its PrevID is the snapshot just
-// processed; otherwise its chain is reconstructed. List order is timestamp
-// order, which is not chain order after a clock step back: the first full of
-// a restarted agent can sort before the old run's last delta, and applying
-// that delta to the new full produced a state no snapshot has. Full
-// snapshots carry no PrevID, so rows stay in timestamp order; only the state
-// of each row is guaranteed.
+// Every row's state is the state reconstruct gives for that snapshot, and a
+// delta's operation is judged against the snapshot it was built on (its
+// PrevID). Timestamp order is not chain order after a clock step back: a
+// restarted agent's first full can sort before the old run's last delta. A
+// full records no predecessor, so it is compared with the snapshot walked
+// before it, and the row is marked Uncertain when the clock visibly went
+// backwards there.
 //
 // States are compared, not delta entries, because a delete that lands on a
 // full-snapshot tick shows up only as absence from the full.
@@ -139,28 +154,31 @@ func computeBlame(ctx context.Context, store storage.Store, target delta.Key) ([
 		return nil, nil, fmt.Errorf("list snapshots: %w", err)
 	}
 
+	type view struct {
+		present bool
+		state   delta.State
+	}
 	var (
-		entries  []blameEntry
-		skipped  []types.SnapshotID
-		running  delta.Snapshot
-		head     types.SnapshotID // the snapshot running holds; "" when unknown
-		prevPres bool
-		prevSt   delta.State
+		entries []blameEntry
+		skipped []types.SnapshotID
+		running delta.Snapshot
+		head    types.SnapshotID // the snapshot running holds; "" when unknown
+		prev    view             // the target in the last snapshot read
+		latest  time.Time        // the latest timestamp walked so far
+		views   = map[types.SnapshotID]view{}
 	)
 
-	for _, meta := range metas {
-		onChain := meta.Kind == types.KindDelta && head != "" && meta.PrevID == head
-
-		// A delta on the running chain whose Kinds excludes the target kind
-		// leaves the target as it was. An empty Kinds is unknown, so it is
-		// loaded.
-		if onChain && len(meta.Kinds) > 0 && !kindsContain(meta.Kinds, target.Kind) {
-			head = meta.ID
-			continue
+	for _, meta := range chainOrder(metas) {
+		walkedBefore := latest
+		if meta.Timestamp.After(latest) {
+			latest = meta.Timestamp
 		}
 
+		// Every delta is read, even one whose Kinds excludes the target: an
+		// unreadable link breaks every snapshot built on it, and snapshot
+		// show would fail on them.
 		var cur delta.Snapshot
-		if onChain {
+		if meta.Kind == types.KindDelta && head != "" && meta.PrevID == head {
 			loaded, err := store.Get(ctx, meta.ID)
 			if err == nil && loaded.Meta.Kind != types.KindDelta {
 				err = fmt.Errorf("snapshot %s is indexed as a delta but stored as %q", meta.ID, loaded.Meta.Kind)
@@ -170,42 +188,91 @@ func computeBlame(ctx context.Context, store storage.Store, target delta.Key) ([
 				continue
 			}
 			cur = delta.Apply(running, loaded.Delta)
-		} else {
-			// A full, or a delta whose base is not the snapshot just
-			// processed.
-			if cur, err = reconstruct(ctx, store, meta.ID); err != nil {
-				skipped, head = append(skipped, meta.ID), ""
-				continue
-			}
+		} else if cur, err = reconstruct(ctx, store, meta.ID); err != nil {
+			skipped, head = append(skipped, meta.ID), ""
+			continue
 		}
 		running, head = cur, meta.ID
 
-		curSt, curPres := running[target]
+		st, present := running[target]
+		now := view{present: present, state: st}
+		views[meta.ID] = now
 
-		switch {
-		case !prevPres && curPres:
-			entries = append(entries, blameEntry{Time: meta.Timestamp, Op: opCreated, Managers: managersFromState(curSt), SnapshotID: meta.ID})
-		case prevPres && !curPres:
-			// Deleted: report the last-known managers.
-			entries = append(entries, blameEntry{Time: meta.Timestamp, Op: opRemoved, Managers: managersFromState(prevSt), SnapshotID: meta.ID})
-		case prevPres && curPres && !bytes.Equal(prevSt, curSt):
-			entries = append(entries, blameEntry{Time: meta.Timestamp, Op: opModified, Managers: managersFromState(curSt), SnapshotID: meta.ID})
+		before, uncertain := prev, false
+		if meta.Kind == types.KindDelta {
+			if v, ok := views[meta.PrevID]; ok {
+				before = v
+			} else {
+				// Its base loads (reconstruct succeeded) but is not listed.
+				uncertain = true
+			}
+		} else if meta.Timestamp.Before(walkedBefore) {
+			uncertain = true
 		}
+		prev = now
 
-		prevPres = curPres
-		prevSt = curSt
+		e := blameEntry{Time: meta.Timestamp, SnapshotID: meta.ID, Uncertain: uncertain}
+		switch {
+		case !before.present && now.present:
+			e.Op, e.Managers = opCreated, managersFromState(now.state)
+		case before.present && !now.present:
+			// Deleted: report the last-known managers.
+			e.Op, e.Managers = opRemoved, managersFromState(before.state)
+		case before.present && now.present && !bytes.Equal(before.state, now.state):
+			e.Op, e.Managers = opModified, managersFromState(now.state)
+		default:
+			continue
+		}
+		entries = append(entries, e)
 	}
 	return entries, skipped, nil
 }
 
-// kindsContain reports whether kinds contains kind.
-func kindsContain(kinds []string, kind string) bool {
-	for _, k := range kinds {
-		if k == kind {
-			return true
+// chainOrder orders metas, which come in timestamp order, so that every delta
+// follows the snapshot it was built on. Roots, meaning fulls and deltas whose
+// PrevID is not listed, keep timestamp order, and each is followed by its
+// descendants before the next root. Snapshots on a PrevID cycle come last;
+// reconstruct rejects them.
+func chainOrder(metas []types.SnapshotMeta) []types.SnapshotMeta {
+	listed := make(map[types.SnapshotID]bool, len(metas))
+	for _, m := range metas {
+		listed[m.ID] = true
+	}
+	children := map[types.SnapshotID][]types.SnapshotMeta{}
+	var roots []types.SnapshotMeta
+	for _, m := range metas {
+		if m.Kind == types.KindDelta && listed[m.PrevID] {
+			children[m.PrevID] = append(children[m.PrevID], m)
+		} else {
+			roots = append(roots, m)
 		}
 	}
-	return false
+
+	out := make([]types.SnapshotMeta, 0, len(metas))
+	visited := make(map[types.SnapshotID]bool, len(metas))
+	for _, root := range roots {
+		// Iterative: a chain can be thousands of deltas long.
+		stack := []types.SnapshotMeta{root}
+		for len(stack) > 0 {
+			m := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			if visited[m.ID] {
+				continue
+			}
+			visited[m.ID] = true
+			out = append(out, m)
+			kids := children[m.ID]
+			for i := len(kids) - 1; i >= 0; i-- {
+				stack = append(stack, kids[i])
+			}
+		}
+	}
+	for _, m := range metas {
+		if !visited[m.ID] {
+			out = append(out, m)
+		}
+	}
+	return out
 }
 
 // managersFromState returns the ktm.io/managers annotation of s, or "" when

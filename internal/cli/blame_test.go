@@ -284,7 +284,11 @@ func assertAgreesWithShow(t *testing.T, store storage.Store, target delta.Key, e
 func opsOf(entries []blameEntry) []string {
 	var out []string
 	for _, e := range entries {
-		out = append(out, string(e.Op)+"@"+string(e.SnapshotID))
+		op := string(e.Op)
+		if e.Uncertain {
+			op += "?"
+		}
+		out = append(out, op+"@"+string(e.SnapshotID))
 	}
 	return out
 }
@@ -315,13 +319,14 @@ func TestComputeBlame_FollowsPrevIDAcrossClockStepBack(t *testing.T) {
 			if err != nil || len(skipped) > 0 {
 				t.Fatalf("computeBlame: err=%v skipped=%v", err, skipped)
 			}
+			// The old delta follows its own full; the new full comes after
+			// the old run, flagged because its clock went backwards.
 			want := []string{
 				"CREATED@" + string(oldFull.ID),
-				"MODIFIED@" + string(newFull.ID),
-				"MODIFIED@" + string(oldDelta.ID), // back to v1, as snapshot show reports
+				"MODIFIED?@" + string(newFull.ID),
 			}
 			if got := opsOf(entries); strings.Join(got, " ") != strings.Join(want, " ") {
-				t.Fatalf("blame rows = %v, want %v", got, want)
+				t.Fatalf("blame rows = %v, want %v (old delta %s)", got, want, oldDelta.ID)
 			}
 			assertAgreesWithShow(t, store, target, entries)
 		})
@@ -362,5 +367,55 @@ func TestBlame_SkipsUnreadableSnapshots(t *testing.T) {
 	}
 	if !strings.Contains(buf.String(), string(f2.ID)) {
 		t.Errorf("runBlame did not print the readable rows:\n%s", buf.String())
+	}
+}
+
+// A delta's operation is judged against the snapshot it was built on. Here
+// the full holds v1 and its delta, stamped a minute earlier by a clock that
+// stepped back, changes it to v2: the target was created at the full and
+// modified at the delta, whatever the timestamps say.
+func TestComputeBlame_DeltaStampedBeforeItsBase(t *testing.T) {
+	_, store := seedBlameStore(t)
+	target := key("ConfigMap", "default", "cfg")
+	full := mustPutFull(t, store, at(2026, 5, 20, 10, 1), delta.Snapshot{target: []byte(`{"v":"A"}`)})
+	d := mustPutDelta(t, store, at(2026, 5, 20, 10, 0), full.ID, delta.Delta{Modified: map[delta.Key]delta.State{target: []byte(`{"v":"B"}`)}})
+
+	entries, skipped, err := computeBlame(context.Background(), store, target)
+	if err != nil || len(skipped) > 0 {
+		t.Fatalf("computeBlame: err=%v skipped=%v", err, skipped)
+	}
+	want := []string{"CREATED@" + string(full.ID), "MODIFIED@" + string(d.ID)}
+	if got := opsOf(entries); strings.Join(got, " ") != strings.Join(want, " ") {
+		t.Fatalf("blame rows = %v, want %v", got, want)
+	}
+	assertAgreesWithShow(t, store, target, entries)
+}
+
+// A delta whose Kinds excludes the target still has to be readable: every
+// later snapshot is built on it. Blame must report it, not walk past it to a
+// clean exit while snapshot show fails on the same snapshots.
+func TestBlame_ReportsUnreadableDeltaOfAnotherKind(t *testing.T) {
+	dir, store := seedBlameStore(t)
+	target := key("ConfigMap", "default", "cfg")
+	dep := key("Deployment", "default", "api")
+	f := mustPutFull(t, store, at(2026, 5, 20, 10, 0), delta.Snapshot{target: []byte(`{"v":1}`), dep: []byte(`{"image":"v1"}`)})
+	depOnly := mustPutDelta(t, store, at(2026, 5, 20, 10, 5), f.ID, delta.Delta{Modified: map[delta.Key]delta.State{dep: []byte(`{"image":"v2"}`)}})
+	later := mustPutDelta(t, store, at(2026, 5, 20, 10, 10), depOnly.ID, delta.Delta{Modified: map[delta.Key]delta.State{target: []byte(`{"v":2}`)}})
+	if err := os.WriteFile(filepath.Join(dir, "snapshots", string(depOnly.ID), "delta.json"), []byte("{garbage"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reconstruct(context.Background(), store, later.ID); err == nil {
+		t.Fatal("test is invalid: snapshot show can reconstruct past the damaged delta")
+	}
+
+	_, skipped, err := computeBlame(context.Background(), store, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(skipped) != 2 || skipped[0] != depOnly.ID || skipped[1] != later.ID {
+		t.Fatalf("skipped = %v, want [%s %s]", skipped, depOnly.ID, later.ID)
+	}
+	if err := runBlame(&bytes.Buffer{}, dir, target, ""); err == nil {
+		t.Fatal("runBlame exited cleanly past an unreadable delta")
 	}
 }

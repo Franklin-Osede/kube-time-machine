@@ -35,10 +35,11 @@ Items move to issues or the CHANGELOG as they are picked up.
 
 - [ ] `Local.List` copies the index slice but not each entry's `Kinds` slice,
       so a caller can mutate stored metadata. No caller does today; clone it.
-- [ ] Snapshot metadata has no run identifier, and full snapshots no
-      `PrevID`, so after a clock step back `ktm blame` can show rows out of
-      causal order (each row's state is still correct). Ordering by run would
-      need a format change and an ADR.
+- [ ] Full snapshots have no `PrevID` and metadata no run identifier, so
+      `ktm blame` cannot order a full against the run before it when the clock
+      steps back; it marks the row `?`. A clock that steps back by more than
+      a whole run goes undetected. Ordering by run would need a format change
+      and an ADR.
 - [ ] Directories left by a write interrupted before `meta.json` are never
       indexed and never removed, so they leak disk space. Decide whether the
       writer may delete them at open.
