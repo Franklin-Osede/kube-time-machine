@@ -1233,3 +1233,65 @@ func TestOpenRecoversCommittedSnapshotsMissingFromIndex(t *testing.T) {
 		t.Errorf("writer did not persist the recovered entry: %s", b)
 	}
 }
+
+// Recovery reads every ancestor of an unindexed delta, not just its index
+// entry: an indexed base can be damaged or half-way through a delete, and
+// adopting the delta would list a snapshot nobody can reconstruct.
+func TestOpenDoesNotRecoverOntoUnloadableAncestors(t *testing.T) {
+	cases := map[string]func(t *testing.T, root string, base types.SnapshotMeta){
+		"base payload corrupt": func(t *testing.T, root string, base types.SnapshotMeta) {
+			p := filepath.Join(root, "snapshots", string(base.ID), "full.json")
+			if err := os.WriteFile(p, []byte("{not json"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"base staged for deletion": func(t *testing.T, root string, base types.SnapshotMeta) {
+			if err := os.MkdirAll(filepath.Join(root, ".deleting"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(filepath.Join(root, "snapshots", string(base.ID)), filepath.Join(root, ".deleting", string(base.ID))); err != nil {
+				t.Fatal(err)
+			}
+		},
+	}
+	for name, damage := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			root := t.TempDir()
+			s, err := storage.NewLocal(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			base, err := s.PutFull(ctx, at(2026, 5, 20, 10, 0, 0, 0), delta.Snapshot{key("ConfigMap", "default", "cfg"): []byte(`{"v":1}`)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			unindexed, err := s.PutDelta(ctx, at(2026, 5, 20, 10, 5, 0, 0), base.ID, delta.Delta{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			b, _ := json.Marshal([]types.SnapshotMeta{base})
+			if err := os.WriteFile(filepath.Join(root, "index.json"), b, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			damage(t, root, base)
+
+			ro, err := storage.OpenForRead(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			metas, err := ro.List(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, m := range metas {
+				if m.ID == unindexed.ID {
+					t.Fatalf("recovered %s, whose base cannot be loaded", unindexed.ID)
+				}
+			}
+		})
+	}
+}

@@ -28,7 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   crash between writing a snapshot and updating the index leaves. Before,
   such a snapshot was hidden from `list`, `blame` and retention, which could
   delete its base, yet reappeared in any copy whose index was rebuilt. The
-  agent persists the repair; the CLI repairs in memory only.
+  agent persists the repair; the CLI repairs in memory only. A snapshot is
+  recovered only if it and every snapshot it is built on load from disk.
 - `ktm blame` walks each delta after the snapshot it was built on and judges
   its operation against that snapshot. After a clock step back across an
   agent restart it applied the old run's last delta to the new run's full

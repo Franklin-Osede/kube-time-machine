@@ -317,7 +317,7 @@ func (l *Local) recoverUnindexed() error {
 			found = append(found, meta)
 		}
 	}
-	found = reconstructable(l.index, found)
+	found = l.reconstructable(found)
 	if len(found) == 0 {
 		return nil
 	}
@@ -337,32 +337,52 @@ func (l *Local) recoverUnindexed() error {
 }
 
 // reconstructable returns the candidates whose PrevID chain reaches a full
-// snapshot through indexed or candidate snapshots. An unindexed delta is
-// invisible to GC, which can delete its base; adopting it would list a
-// snapshot nobody can reconstruct (invariant 7).
-func reconstructable(indexed, candidates []types.SnapshotMeta) []types.SnapshotMeta {
-	byID := make(map[types.SnapshotID]types.SnapshotMeta, len(indexed)+len(candidates))
-	for _, m := range indexed {
+// snapshot through indexed or candidate snapshots, every one of which loads
+// from disk. An unindexed delta is invisible to GC, which can delete its
+// base, and an indexed ancestor can be damaged or staged for deletion;
+// adopting such a delta would list a snapshot nobody can reconstruct
+// (invariant 7). Each snapshot is read at most once.
+func (l *Local) reconstructable(candidates []types.SnapshotMeta) []types.SnapshotMeta {
+	byID := make(map[types.SnapshotID]types.SnapshotMeta, len(l.index)+len(candidates))
+	for _, m := range l.index {
 		byID[m.ID] = m
 	}
 	for _, m := range candidates {
 		byID[m.ID] = m
+	}
+	loads := map[types.SnapshotID]bool{}
+	loadable := func(id types.SnapshotID) bool {
+		ok, seen := loads[id]
+		if !seen {
+			_, err := l.Get(context.Background(), id)
+			ok = err == nil
+			loads[id] = ok
+		}
+		return ok
 	}
 	var out []types.SnapshotMeta
 	for _, m := range candidates {
-		cur, seen := m, map[types.SnapshotID]bool{}
-		for cur.Kind == types.KindDelta && !seen[cur.ID] {
+		cur, seen, ok := m, map[types.SnapshotID]bool{}, true
+		for {
+			if seen[cur.ID] || !loadable(cur.ID) {
+				ok = false
+				break
+			}
 			seen[cur.ID] = true
-			next, ok := byID[cur.PrevID]
-			if !ok {
+			if cur.Kind == types.KindFull {
+				break
+			}
+			next, found := byID[cur.PrevID]
+			if !found {
+				ok = false
 				break
 			}
 			cur = next
 		}
-		if cur.Kind == types.KindFull {
+		if ok {
 			out = append(out, m)
 		} else {
-			slog.Warn("storage: not recovering unindexed snapshot; its delta chain is broken", "id", m.ID)
+			slog.Warn("storage: not recovering unindexed snapshot; its delta chain cannot be reconstructed", "id", m.ID)
 		}
 	}
 	return out
