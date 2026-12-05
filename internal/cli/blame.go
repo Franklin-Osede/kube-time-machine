@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strings"
 	"text/tabwriter"
 	"time"
 
@@ -78,68 +79,106 @@ func runBlame(out io.Writer, storageDir string, target delta.Key, namespace stri
 		target.Namespace = namespace
 	}
 
-	entries, err := computeBlame(context.Background(), store, target)
+	entries, skipped, err := computeBlame(context.Background(), store, target)
 	if err != nil {
 		return err
 	}
 
-	if len(entries) == 0 {
+	if len(entries) == 0 && len(skipped) == 0 {
 		fmt.Fprintf(out, "no history found for %s in %s\n", keyString(target), storageDir)
 		return nil
 	}
 
-	w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(w, "TIME\tOP\tMANAGERS\tSNAPSHOT")
-	for _, e := range entries {
-		managers := e.Managers
-		if managers == "" {
-			managers = "-"
+	if len(entries) > 0 {
+		w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+		fmt.Fprintln(w, "TIME\tOP\tMANAGERS\tSNAPSHOT")
+		for _, e := range entries {
+			managers := e.Managers
+			if managers == "" {
+				managers = "-"
+			}
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", e.Time.Format(time.RFC3339), e.Op, managers, e.SnapshotID)
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", e.Time.Format(time.RFC3339), e.Op, managers, e.SnapshotID)
+		if err := w.Flush(); err != nil {
+			return err
+		}
 	}
-	return w.Flush()
+	if len(skipped) > 0 {
+		return fmt.Errorf("%d snapshot(s) could not be read and were left out, so the timeline may miss changes recorded in them: %s",
+			len(skipped), joinIDs(skipped))
+	}
+	return nil
 }
 
-// computeBlame walks the history in order, keeping a running reconstruction,
-// and emits an entry whenever the target appears, changes or disappears.
+func joinIDs(ids []types.SnapshotID) string {
+	parts := make([]string, len(ids))
+	for i, id := range ids {
+		parts[i] = string(id)
+	}
+	return strings.Join(parts, ", ")
+}
+
+// computeBlame walks the history in Store.List order and emits an entry
+// whenever the target appears, changes or disappears. It returns the IDs of
+// snapshots it could not read; they are left out rather than ending the walk.
 //
-// One running reconstruction costs O(N + changes), where N independent
-// reconstructs would cost O(N * fullEvery) reads. It compares states, not
-// delta entries, because a delete that lands on a full-snapshot tick shows up
-// only as absence from the full, never as a removed entry.
-func computeBlame(ctx context.Context, store storage.Store, target delta.Key) ([]blameEntry, error) {
+// Every row's state is the state reconstruct gives for that snapshot. A delta
+// is applied to the running state only when its PrevID is the snapshot just
+// processed; otherwise its chain is reconstructed. List order is timestamp
+// order, which is not chain order after a clock step back: the first full of
+// a restarted agent can sort before the old run's last delta, and applying
+// that delta to the new full produced a state no snapshot has. Full
+// snapshots carry no PrevID, so rows stay in timestamp order; only the state
+// of each row is guaranteed.
+//
+// States are compared, not delta entries, because a delete that lands on a
+// full-snapshot tick shows up only as absence from the full.
+func computeBlame(ctx context.Context, store storage.Store, target delta.Key) ([]blameEntry, []types.SnapshotID, error) {
 	metas, err := store.List(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("list snapshots: %w", err)
+		return nil, nil, fmt.Errorf("list snapshots: %w", err)
 	}
 
 	var (
 		entries  []blameEntry
+		skipped  []types.SnapshotID
 		running  delta.Snapshot
+		head     types.SnapshotID // the snapshot running holds; "" when unknown
 		prevPres bool
 		prevSt   delta.State
 	)
 
 	for _, meta := range metas {
-		// Skip a delta whose Kinds excludes the target kind. Fulls are always
-		// loaded because they replace the running state, and an empty Kinds is
-		// unknown, so it is loaded too.
-		if meta.Kind == types.KindDelta && len(meta.Kinds) > 0 && !kindsContain(meta.Kinds, target.Kind) {
+		onChain := meta.Kind == types.KindDelta && head != "" && meta.PrevID == head
+
+		// A delta on the running chain whose Kinds excludes the target kind
+		// leaves the target as it was. An empty Kinds is unknown, so it is
+		// loaded.
+		if onChain && len(meta.Kinds) > 0 && !kindsContain(meta.Kinds, target.Kind) {
+			head = meta.ID
 			continue
 		}
 
-		loaded, err := store.Get(ctx, meta.ID)
-		if err != nil {
-			return nil, fmt.Errorf("load snapshot %s: %w", meta.ID, err)
+		var cur delta.Snapshot
+		if onChain {
+			loaded, err := store.Get(ctx, meta.ID)
+			if err == nil && loaded.Meta.Kind != types.KindDelta {
+				err = fmt.Errorf("snapshot %s is indexed as a delta but stored as %q", meta.ID, loaded.Meta.Kind)
+			}
+			if err != nil {
+				skipped, head = append(skipped, meta.ID), ""
+				continue
+			}
+			cur = delta.Apply(running, loaded.Delta)
+		} else {
+			// A full, or a delta whose base is not the snapshot just
+			// processed.
+			if cur, err = reconstruct(ctx, store, meta.ID); err != nil {
+				skipped, head = append(skipped, meta.ID), ""
+				continue
+			}
 		}
-		switch loaded.Meta.Kind {
-		case types.KindFull:
-			running = loaded.Full
-		case types.KindDelta:
-			running = delta.Apply(running, loaded.Delta)
-		default:
-			return nil, fmt.Errorf("snapshot %s has unknown kind %q", meta.ID, loaded.Meta.Kind)
-		}
+		running, head = cur, meta.ID
 
 		curSt, curPres := running[target]
 
@@ -156,7 +195,7 @@ func computeBlame(ctx context.Context, store storage.Store, target delta.Key) ([
 		prevPres = curPres
 		prevSt = curSt
 	}
-	return entries, nil
+	return entries, skipped, nil
 }
 
 // kindsContain reports whether kinds contains kind.

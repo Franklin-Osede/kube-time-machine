@@ -35,11 +35,10 @@ Items move to issues or the CHANGELOG as they are picked up.
 
 - [ ] `Local.List` copies the index slice but not each entry's `Kinds` slice,
       so a caller can mutate stored metadata. No caller does today; clone it.
-- [ ] `ktm blame` replays deltas in timestamp order and ignores `PrevID`.
-      After a clock step back across a restart it can disagree with
-      `ktm snapshot show`, which follows the chain. A full written after restart
-      can sort between an older full and its quiet delta, causing blame to omit
-      a transition that `snapshot show` can reconstruct.
+- [ ] Snapshot metadata has no run identifier, and full snapshots no
+      `PrevID`, so after a clock step back `ktm blame` can show rows out of
+      causal order (each row's state is still correct). Ordering by run would
+      need a format change and an ADR.
 - [ ] Reconcile committed snapshot directories missing from a valid index. GC
       cannot collect an unindexed delta or protect its base. A later rebuild
       can expose a delta whose base has already expired.

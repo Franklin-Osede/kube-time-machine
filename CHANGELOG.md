@@ -24,6 +24,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `ktm blame` follows each delta's `PrevID`. After a clock step back across
+  an agent restart it applied the old run's last delta to the new run's full
+  snapshot, and could report a state no snapshot has or miss a change that
+  `ktm snapshot show` reconstructs.
+- `ktm blame` no longer fails outright when one snapshot cannot be read. It
+  prints the rest of the timeline, names the skipped snapshots and exits
+  non-zero.
 - Readiness now fails when the agent stops receiving changes. Before, an agent
   whose watches were forbidden mid-run (for example, a deleted
   ClusterRoleBinding) stayed Ready and kept writing its stale cache as new
