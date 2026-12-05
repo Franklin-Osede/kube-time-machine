@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -27,8 +26,6 @@ import (
 // Readiness comes back only once a relist succeeds and the change made during
 // the outage reaches the buffer.
 func TestReadinessFailsWhileWatchIsBrokenAndRecovers(t *testing.T) {
-	cmGVR := corev1.SchemeGroupVersion.WithResource("configmaps")
-	cmGVK := corev1.SchemeGroupVersion.WithKind("ConfigMap")
 	forbidden := k8serrors.NewForbidden(schema.GroupResource{Resource: "configmaps"}, "",
 		errors.New("ClusterRoleBinding deleted"))
 
@@ -37,23 +34,14 @@ func TestReadinessFailsWhileWatchIsBrokenAndRecovers(t *testing.T) {
 	})
 	var (
 		broken  atomic.Bool
-		listRV  atomic.Int64
 		mu      sync.Mutex
 		watcher *watch.RaceFreeFakeWatcher
 	)
-	// A real API server returns a newer resourceVersion on every list; the
-	// fake tracker returns none, so the reactor supplies one.
 	client.PrependReactor("list", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
 		if broken.Load() {
 			return true, nil, forbidden
 		}
-		obj, err := client.Tracker().List(cmGVR, cmGVK, "")
-		if err != nil {
-			return true, nil, err
-		}
-		list := obj.(*corev1.ConfigMapList)
-		list.ResourceVersion = strconv.FormatInt(listRV.Add(1), 10)
-		return true, list, nil
+		return false, nil, nil
 	})
 	client.PrependWatchReactor("configmaps", func(k8stesting.Action) (bool, watch.Interface, error) {
 		if broken.Load() {

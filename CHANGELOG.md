@@ -40,8 +40,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   whose watches were forbidden mid-run (for example, a deleted
   ClusterRoleBinding) stayed Ready and kept writing its stale cache as new
   snapshots, so the history claimed a state the cluster no longer had.
-  Readiness now returns 503 once list/watch errors persist for a minute with
-  no successful sync, and recovers after the next successful relist.
+  Readiness now returns 503 once list and watch calls keep failing for a
+  minute, including 429 and connection-refused errors that client-go retries
+  silently, and recovers as soon as one succeeds. The informers sync with a
+  plain list instead of WatchList, so that success is observable.
 - Readiness also fails when the last successful flush is older than three
   intervals, so a write stuck on a stalled volume surfaces; before, only
   completed failures counted. `/metrics` no longer waits on a flush in
