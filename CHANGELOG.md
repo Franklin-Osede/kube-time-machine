@@ -7,10 +7,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-06
+
+First supported release. v0.1.0 was withdrawn (see below); v0.1.1 is the
+version to install.
+
 ### Added
 
 - `/metrics` exposes `ktm_last_flush_success_timestamp_seconds` and
   `ktm_watch_healthy`.
+- Stores carry a `format.json` layout version. The agent and the CLI refuse
+  a store written in a newer format before reading or repairing it, so a
+  future layout change cannot be misread or corrupted by an older build.
+  Stores from v0.1.1-rc.1 have no marker, are read as format 1, and get the
+  marker the next time the agent opens them (ADR-0008).
+- Publish `ktm` and `ktm-agent` binaries for Linux and macOS (amd64 + arm64)
+  and Windows (amd64). Both are required for Mode A: `ktm-agent` records, `ktm`
+  queries.
+- Publish the multi-architecture agent image and the OCI Helm chart, with
+  SHA-256 checksums attached to the release and source/version/revision
+  labels on the image.
+  Each image index also carries BuildKit's SLSA provenance attestation
+  (`mode=max`, unsigned). There is no signature and no SBOM.
+- Snapshot retention (`--retain-days`) with garbage collection that keeps the
+  most-recent full snapshot before the cutoff as an anchor, so every delta in
+  the retention window stays reconstructable.
+- Health server exposing `/healthz`, `/readyz`, and `/metrics`, wired to
+  Kubernetes liveness and readiness probes and toggleable via
+  `agent.health.enabled`.
+- Opt-in dynamic resource watches, while keeping the default RBAC minimal.
+- `excludeNamespaces` to keep high-churn namespaces out of the history.
+- Optimistic-concurrency rollback and declarative-state history commands.
+- Formatting, race, vet, build, Helm lint, render, and health-toggle contract
+  checks in CI, plus `go mod tidy` drift, `golangci-lint`, and `govulncheck`.
+- `ktm rollback` now prints the destination cluster — context, API server, and
+  kubeconfig user — before applying anything, including under `--yes`, and
+  accepts `--context` to select a kubeconfig context explicitly.
+- `storage.retain` (default `true`) annotates the PVC with
+  `helm.sh/resource-policy: keep` so `helm uninstall` no longer destroys the
+  recorded history, and `storage.existingClaim` binds a fresh install to a PVC
+  kept from a previous release.
+- An end-to-end test (`test/e2e/e2e.sh`, `make e2e`) that drives the full
+  product loop against a real kind cluster: install → record → mutate →
+  reconstruct → blame → rollback, plus the create-on-404 refusal and PVC
+  retention. Runs in CI on pull requests and pushes to main.
+- `values.schema.json`, so invalid chart values fail at `helm install` rather
+  than as a CrashLoopBackOff. It also rejects non-read-only verbs in
+  `rbac.extraRules`, which would otherwise silently widen a cluster-scoped role.
 
 ### Changed
 
@@ -24,6 +67,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The chart schema refuses `rbac.extraRules` entries with a wildcard API group
   or resource, or with `secrets`. Such a rule let the agent's service account
   read Secrets, which the agent never records.
+- The chart's default memory is now a `256Mi` request and a `512Mi` limit
+  (was `64Mi` and `256Mi`). With about 20 MB of ConfigMap data the agent was
+  OOMKilled under the old limit while writing full snapshots.
+  `docs/install.md` § Sizing memory has the measured runs and their limits.
+- The agent sets the Go garbage collector's soft limit to 90% of its
+  container's memory limit, which the chart passes in as `KTM_MEMORY_LIMIT`.
+  It is a collection target, not a cap. An explicit `GOMEMLIMIT` takes
+  precedence.
 
 ### Fixed
 
@@ -69,66 +120,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   restart repairs the index after a snapshot directory is removed by hand. The
   install guide no longer suggests narrowing the `ClusterRole` to some
   namespaces, which stops the agent from listing.
-
-## [0.1.1] - Unreleased
-
-First supported release. v0.1.0 was withdrawn (see below); v0.1.1 is the
-version to install.
-
-### Added
-
-- Stores carry a `format.json` layout version. The agent and the CLI refuse
-  a store written in a newer format before reading or repairing it, so a
-  future layout change cannot be misread or corrupted by an older build.
-  Stores from v0.1.1-rc.1 have no marker, are read as format 1, and get the
-  marker the next time the agent opens them (ADR-0008).
-- Publish `ktm` and `ktm-agent` binaries for Linux and macOS (amd64 + arm64)
-  and Windows (amd64). Both are required for Mode A: `ktm-agent` records, `ktm`
-  queries.
-- Publish the multi-architecture agent image and the OCI Helm chart, with
-  SHA-256 checksums attached to the release and source/version/revision
-  labels on the image.
-  Each image index also carries BuildKit's SLSA provenance attestation
-  (`mode=max`, unsigned). There is no signature and no SBOM.
-- Snapshot retention (`--retain-days`) with garbage collection that keeps the
-  most-recent full snapshot before the cutoff as an anchor, so every delta in
-  the retention window stays reconstructable.
-- Health server exposing `/healthz`, `/readyz`, and `/metrics`, wired to
-  Kubernetes liveness and readiness probes and toggleable via
-  `agent.health.enabled`.
-- Opt-in dynamic resource watches, while keeping the default RBAC minimal.
-- `excludeNamespaces` to keep high-churn namespaces out of the history.
-- Optimistic-concurrency rollback and declarative-state history commands.
-- Formatting, race, vet, build, Helm lint, render, and health-toggle contract
-  checks in CI, plus `go mod tidy` drift, `golangci-lint`, and `govulncheck`.
-- `ktm rollback` now prints the destination cluster — context, API server, and
-  kubeconfig user — before applying anything, including under `--yes`, and
-  accepts `--context` to select a kubeconfig context explicitly.
-- `storage.retain` (default `true`) annotates the PVC with
-  `helm.sh/resource-policy: keep` so `helm uninstall` no longer destroys the
-  recorded history, and `storage.existingClaim` binds a fresh install to a PVC
-  kept from a previous release.
-- An end-to-end test (`test/e2e/e2e.sh`, `make e2e`) that drives the full
-  product loop against a real kind cluster: install → record → mutate →
-  reconstruct → blame → rollback, plus the create-on-404 refusal and PVC
-  retention. Runs in CI on pull requests and pushes to main.
-- `values.schema.json`, so invalid chart values fail at `helm install` rather
-  than as a CrashLoopBackOff. It also rejects non-read-only verbs in
-  `rbac.extraRules`, which would otherwise silently widen a cluster-scoped role.
-
-### Changed
-
-- The chart's default memory is now a `256Mi` request and a `512Mi` limit
-  (was `64Mi` and `256Mi`). With about 20 MB of ConfigMap data the agent was
-  OOMKilled under the old limit while writing full snapshots.
-  `docs/install.md` § Sizing memory has the measured runs and their limits.
-- The agent sets the Go garbage collector's soft limit to 90% of its
-  container's memory limit, which the chart passes in as `KTM_MEMORY_LIMIT`.
-  It is a collection target, not a cap. An explicit `GOMEMLIMIT` takes
-  precedence.
-
-### Fixed
-
 - Retention could delete the base of a delta inside the retention window.
   GC chose its anchor by timestamp, and a clock step back across an agent
   restart can sort a new full snapshot between a delta and its base. GC now
@@ -271,7 +262,6 @@ version to install.
   # Local (Mode A):
   chmod -R go-rwx <your --storage-dir>
   ```
-
 - Documented what the PVC holds: the agent persists full ConfigMap `data`
   cluster-wide as plaintext JSON. Secrets are deliberately not watched and the
   ClusterRole is read-only. See the Security section of `docs/install.md`.
