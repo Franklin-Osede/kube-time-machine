@@ -5,7 +5,7 @@ Items move to issues or the CHANGELOG as they are picked up.
 
 ## Before v0.1.1
 
-- [ ] On the day `v0.1.1` is tagged, in the commit that gets the tag: date
+- [x] On the day `v0.1.1` is tagged, in the commit that gets the tag: date
       the `[0.1.1]` CHANGELOG entry with that day, and set `VERSION` /
       `CHART_VERSION` to the stable release in the README, `docs/install.md`
       and `docs/runbook.md`. Change the README status table to "released"
@@ -32,8 +32,9 @@ Items move to issues or the CHANGELOG as they are picked up.
       verified with `release-gate` on 2026-12-06, including a fresh install
       of the published chart and the published-binary quick start; see
       [docs/security/image-scan-v0.1.1-rc.5.md](docs/security/image-scan-v0.1.1-rc.5.md).
-- [ ] Rescan the stable image after it is published and before the public
-      announcement; add its record under `docs/security/`.
+- [x] Rescan the stable image after it is published and before the public
+      announcement: see
+      [docs/security/image-scan-v0.1.1.md](docs/security/image-scan-v0.1.1.md).
 - [x] Launch drafts moved outside the repository; keep them unpublished until
       the stable release and demo link are verified.
 
