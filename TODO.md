@@ -32,8 +32,9 @@ Items move to issues or the CHANGELOG as they are picked up.
       verified with `release-gate` on 2026-12-06, including a fresh install
       of the published chart and the published-binary quick start; see
       [docs/security/image-scan-v0.1.1-rc.5.md](docs/security/image-scan-v0.1.1-rc.5.md).
-- [ ] Rescan the stable image after it is published and before the public
-      announcement; add its record under `docs/security/`.
+- [x] Rescan the stable image after it is published and before the public
+      announcement: see
+      [docs/security/image-scan-v0.1.1.md](docs/security/image-scan-v0.1.1.md).
 - [x] Launch drafts moved outside the repository; keep them unpublished until
       the stable release and demo link are verified.
 
