@@ -39,7 +39,7 @@ _Resolution:_ restore the chart's ClusterRole and ClusterRoleBinding, for exampl
 A GVR in `agent.watchResources` that the API server does not serve stops the agent at startup with `check --watch-resources: ...`. One that RBAC denies does not leave the Pod hanging: after 2 minutes the agent exits with `agent: dynamic: informer cache sync timed out after 2m0s` and the Pod restarts. See [Scenario 6](#scenario-6-agent-crash-loop-crashloopbackoff). To remove all extra resources:
 
 ```bash
-CHART_VERSION=0.1.1-rc.4   # the installed version; `helm list -n ktm-system` shows it
+CHART_VERSION=0.1.1-rc.5   # the installed version; `helm list -n ktm-system` shows it
 helm upgrade ktm oci://ghcr.io/franklin-osede/charts/kube-time-machine \
   --version "$CHART_VERSION" -n ktm-system --reuse-values \
   --set-json 'agent.watchResources=[]'
@@ -244,7 +244,7 @@ Prefer, in order:
 The agent records all ConfigMaps in watched namespaces by design. Secrets are never recorded: `agent.watchResources` refuses them. If a namespace contains ConfigMaps with sensitive values (database passwords, API keys stored in plaintext configs), exclude it:
 
 ```bash
-CHART_VERSION=0.1.1-rc.4   # the installed version; `helm list -n ktm-system` shows it
+CHART_VERSION=0.1.1-rc.5   # the installed version; `helm list -n ktm-system` shows it
 helm upgrade ktm oci://ghcr.io/franklin-osede/charts/kube-time-machine \
   --version "$CHART_VERSION" -n ktm-system --reuse-values \
   --set-json 'agent.excludeNamespaces=["kube-system","kube-public","kube-node-lease","sensitive-ns"]'
@@ -276,7 +276,7 @@ kubectl -n ktm-system scale deploy/ktm-kube-time-machine --replicas=0
 kubectl -n ktm-system delete pvc/ktm-kube-time-machine-data
 
 # Re-deploy with the installed chart version (the chart creates a new PVC)
-CHART_VERSION=0.1.1-rc.4   # `helm list -n ktm-system` shows it
+CHART_VERSION=0.1.1-rc.5   # `helm list -n ktm-system` shows it
 helm upgrade ktm oci://ghcr.io/franklin-osede/charts/kube-time-machine \
   --version "$CHART_VERSION" -n ktm-system --reuse-values
 

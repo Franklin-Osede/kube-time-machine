@@ -26,6 +26,12 @@ Items move to issues or the CHANGELOG as they are picked up.
       and verify it with `release-gate`. Tagged on `8617653` and verified
       on 2026-11-15; evidence is in the rc.4 scan record above. After rc.4 the
       scope is frozen: only security, data-loss or installation defects reopen it.
+- [x] Tag `v0.1.1-rc.5` from the fixes in PR #34 (readiness on stale
+      recording, live replicas on rollback, blame chain order, index
+      recovery) and the dated changelog (PR #35). Tagged on `362dd07` and
+      verified with `release-gate` on 2026-12-06, including a fresh install
+      of the published chart and the published-binary quick start; see
+      [docs/security/image-scan-v0.1.1-rc.5.md](docs/security/image-scan-v0.1.1-rc.5.md).
 - [ ] Rescan the stable image after it is published and before the public
       announcement; add its record under `docs/security/`.
 - [x] Launch drafts moved outside the repository; keep them unpublished until

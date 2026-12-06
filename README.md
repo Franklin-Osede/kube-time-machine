@@ -13,7 +13,7 @@ It has two binaries that share a storage directory: `ktm-agent` records, and
 
 | | |
 |---|---|
-| Latest published build | `v0.1.1-rc.4` prerelease: binaries, multi-arch agent image and OCI chart, verified |
+| Latest published build | `v0.1.1-rc.5` prerelease: binaries, multi-arch agent image and OCI chart, verified |
 | Stable `v0.1.1` | Pending |
 | Supported kinds | Deployments and ConfigMaps (record, diff, blame, rollback) |
 | Storage | Local directory or a PersistentVolume. No cloud storage |
@@ -77,14 +77,14 @@ That makes the history sampled, not a log of every write:
 ## Quick start
 
 The quick-start workflow was verified with zsh on a fresh kind cluster using
-the published rc.4 binaries. Set `VERSION` to the release you want; until the
-stable release, the newest verified build is `v0.1.1-rc.4`.
+the published rc.5 binaries. Set `VERSION` to the release you want; until the
+stable release, the newest verified build is `v0.1.1-rc.5`.
 
 Install the two binaries and check them against the published checksums. Both
 are moved into place only after both checksums verify:
 
 ```bash
-VERSION=v0.1.1-rc.4
+VERSION=v0.1.1-rc.5
 OS=$(uname -s | tr '[:upper:]' '[:lower:]')
 ARCH=$(uname -m)
 case "$ARCH" in x86_64) ARCH=amd64 ;; aarch64) ARCH=arm64 ;; esac
@@ -162,7 +162,7 @@ The Helm chart runs the agent as a single Pod that writes to a PersistentVolume:
 
 ```bash
 helm install ktm oci://ghcr.io/franklin-osede/charts/kube-time-machine \
-  --version 0.1.1-rc.4 -n ktm-system --create-namespace
+  --version 0.1.1-rc.5 -n ktm-system --create-namespace
 ```
 
 `ktm` reads a local directory and does not talk to the agent, so to query this
