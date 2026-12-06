@@ -9,11 +9,12 @@ import (
 	"sync"
 	"time"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/dynamic"
-	"k8s.io/client-go/dynamic/dynamicinformer"
 	"k8s.io/client-go/tools/cache"
 
 	"github.com/Franklin-Osede/kube-time-machine/internal/delta"
@@ -27,12 +28,17 @@ import (
 // It is the Phase 2 extension point: blame and rollback support only the
 // typed kinds.
 type DynamicInformers struct {
-	factory     dynamicinformer.DynamicSharedInformerFactory
+	client      dynamic.Interface
+	resync      time.Duration
 	gvrs        []schema.GroupVersionResource
 	buf         *Buffer
 	excludeNS   map[string]struct{}
 	ready       chan struct{}
 	syncTimeout time.Duration
+
+	watchMu        sync.Mutex
+	watches        []*watchHealth
+	watchTolerance time.Duration
 }
 
 // NewDynamicInformers constructs a DynamicInformers watching gvrs.
@@ -44,7 +50,6 @@ func NewDynamicInformers(
 	gvrs []schema.GroupVersionResource,
 	excludeNamespaces []string,
 ) *DynamicInformers {
-	factory := dynamicinformer.NewDynamicSharedInformerFactory(client, resync)
 	excludeNS := make(map[string]struct{}, len(excludeNamespaces))
 	for _, ns := range excludeNamespaces {
 		if ns != "" {
@@ -52,7 +57,8 @@ func NewDynamicInformers(
 		}
 	}
 	return &DynamicInformers{
-		factory:   factory,
+		client:    client,
+		resync:    resync,
 		gvrs:      gvrs,
 		buf:       buf,
 		excludeNS: excludeNS,
@@ -74,13 +80,44 @@ func (d *DynamicInformers) WithSyncTimeout(timeout time.Duration) *DynamicInform
 	return d
 }
 
+// WithWatchErrorTolerance sets how long list/watch calls may keep failing before
+// WatchStatus reports unhealthy. Call it before Start.
+func (d *DynamicInformers) WithWatchErrorTolerance(t time.Duration) *DynamicInformers {
+	d.watchTolerance = t
+	return d
+}
+
+func (d *DynamicInformers) tolerance() time.Duration {
+	if d.watchTolerance > 0 {
+		return d.watchTolerance
+	}
+	return DefaultWatchErrorTolerance
+}
+
+// WatchStatus is Informers.WatchStatus for the dynamic watches. Healthy
+// with no GVRs.
+func (d *DynamicInformers) WatchStatus() (bool, time.Time) {
+	d.watchMu.Lock()
+	defer d.watchMu.Unlock()
+	return watchStatus(d.watches)
+}
+
 // Start runs the informers and blocks until ctx is cancelled, returning
 // ctx.Err(), or returns an error if the initial sync times out.
 func (d *DynamicInformers) Start(ctx context.Context) error {
 	hasSynced := make([]cache.InformerSynced, 0, len(d.gvrs))
+	informers := make([]cache.SharedIndexInformer, 0, len(d.gvrs))
 
 	for _, gvr := range d.gvrs {
-		inf := d.factory.ForResource(gvr).Informer()
+		w := newWatchHealth(gvr.String())
+		w.setTolerance(d.tolerance())
+		resource := d.client.Resource(gvr).Namespace(metav1.NamespaceAll)
+		inf := cache.NewSharedIndexInformerWithOptions(
+			w.listerWatcher(
+				func(ctx context.Context, o metav1.ListOptions) (runtime.Object, error) { return resource.List(ctx, o) },
+				resource.Watch),
+			&unstructured.Unstructured{},
+			cache.SharedIndexInformerOptions{ResyncPeriod: d.resync, ObjectDescription: gvr.String()})
 		gvrCopy := gvr
 
 		handler := cache.ResourceEventHandlerFuncs{
@@ -94,15 +131,22 @@ func (d *DynamicInformers) Start(ctx context.Context) error {
 				d.handleDelete(obj, gvrCopy)
 			},
 		}
-		reg, err := inf.AddEventHandler(handler)
+		d.watchMu.Lock()
+		d.watches = append(d.watches, w)
+		d.watchMu.Unlock()
+		w.store = inf.GetStore()
+		reg, err := inf.AddEventHandler(w.tracking(handler))
 		if err != nil {
 			return fmt.Errorf("agent: dynamic: register handler for %s: %w", gvr.Resource, err)
 		}
 		// The handler's sync, not the informer's: see Informers.synced.
 		hasSynced = append(hasSynced, reg.HasSynced)
+		informers = append(informers, inf)
 	}
 
-	d.factory.Start(ctx.Done())
+	for _, inf := range informers {
+		go inf.RunWithContext(ctx)
+	}
 
 	syncCtx := ctx
 	var syncCancel context.CancelFunc

@@ -1124,3 +1124,174 @@ func TestInvalidFormatMarkerIsRefused(t *testing.T) {
 		})
 	}
 }
+
+// A crash after meta.json commits a snapshot but before index.json lists it
+// leaves a valid index that omits it. Hidden from List, it was invisible to
+// blame and GC (which could then delete its base), yet reappeared in any copy
+// whose index was rebuilt. Opening the store must list it again; incomplete
+// directories and snapshots that cannot be reconstructed stay out.
+func TestOpenRecoversCommittedSnapshotsMissingFromIndex(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	s, err := storage.NewLocal(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := delta.Snapshot{key("ConfigMap", "default", "cfg"): []byte(`{"v":1}`)}
+	first, err := s.PutFull(ctx, at(2026, 5, 20, 10, 0, 0, 0), snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lost, err := s.PutDelta(ctx, at(2026, 5, 20, 10, 5, 0, 0), first.ID, delta.Delta{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// The crash state: index.json without the last snapshot.
+	idx := filepath.Join(root, "index.json")
+	b, err := json.Marshal([]types.SnapshotMeta{first})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(idx, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Incomplete writes: a payload without meta.json, and a meta.json whose
+	// ID does not match its directory.
+	if err := os.MkdirAll(filepath.Join(root, "snapshots", "20260520T101000000Z"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "snapshots", "20260520T101000000Z", "delta.json"), []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mismatched := filepath.Join(root, "snapshots", "20260520T101500000Z")
+	if err := os.MkdirAll(mismatched, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	wrong, _ := json.Marshal(types.SnapshotMeta{ID: "20260520T999999999Z", Kind: types.KindDelta})
+	for name, body := range map[string][]byte{"meta.json": wrong, "delta.json": []byte(`{}`)} {
+		if err := os.WriteFile(filepath.Join(mismatched, name), body, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// A committed delta whose base is gone (GC deleted it while the delta
+	// was unindexed) cannot be reconstructed, so recovering it would break
+	// the guarantee that every listed snapshot is.
+	broken := filepath.Join(root, "snapshots", "20260520T102000000Z")
+	if err := os.MkdirAll(broken, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	brokenMeta, _ := json.Marshal(types.SnapshotMeta{ID: "20260520T102000000Z", Kind: types.KindDelta, PrevID: "20260520T090000000Z", Timestamp: at(2026, 5, 20, 10, 20, 0, 0)})
+	for name, body := range map[string][]byte{"meta.json": brokenMeta, "delta.json": []byte(`{}`)} {
+		if err := os.WriteFile(filepath.Join(broken, name), body, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ids := func(st *storage.Local) []types.SnapshotID {
+		metas, err := st.List(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []types.SnapshotID
+		for _, m := range metas {
+			out = append(out, m.ID)
+		}
+		return out
+	}
+	want := []types.SnapshotID{first.ID, lost.ID}
+
+	before, err := os.ReadFile(idx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ro, err := storage.OpenForRead(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ids(ro); !reflect.DeepEqual(got, want) {
+		t.Errorf("read-only List = %v, want %v", got, want)
+	}
+	if after, _ := os.ReadFile(idx); !reflect.DeepEqual(after, before) {
+		t.Error("read-only open rewrote index.json; repair is the writer's job")
+	}
+
+	w, err := storage.NewLocal(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = w.Close() })
+	if got := ids(w); !reflect.DeepEqual(got, want) {
+		t.Errorf("writer List = %v, want %v", got, want)
+	}
+	var persisted []types.SnapshotMeta
+	if b, err := os.ReadFile(idx); err != nil || json.Unmarshal(b, &persisted) != nil || len(persisted) != 2 {
+		t.Errorf("writer did not persist the recovered entry: %s", b)
+	}
+}
+
+// Recovery reads every ancestor of an unindexed delta, not just its index
+// entry: an indexed base can be damaged or half-way through a delete, and
+// adopting the delta would list a snapshot nobody can reconstruct.
+func TestOpenDoesNotRecoverOntoUnloadableAncestors(t *testing.T) {
+	cases := map[string]func(t *testing.T, root string, base types.SnapshotMeta){
+		"base payload corrupt": func(t *testing.T, root string, base types.SnapshotMeta) {
+			p := filepath.Join(root, "snapshots", string(base.ID), "full.json")
+			if err := os.WriteFile(p, []byte("{not json"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"base staged for deletion": func(t *testing.T, root string, base types.SnapshotMeta) {
+			if err := os.MkdirAll(filepath.Join(root, ".deleting"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(filepath.Join(root, "snapshots", string(base.ID)), filepath.Join(root, ".deleting", string(base.ID))); err != nil {
+				t.Fatal(err)
+			}
+		},
+	}
+	for name, damage := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			root := t.TempDir()
+			s, err := storage.NewLocal(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			base, err := s.PutFull(ctx, at(2026, 5, 20, 10, 0, 0, 0), delta.Snapshot{key("ConfigMap", "default", "cfg"): []byte(`{"v":1}`)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			unindexed, err := s.PutDelta(ctx, at(2026, 5, 20, 10, 5, 0, 0), base.ID, delta.Delta{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			b, _ := json.Marshal([]types.SnapshotMeta{base})
+			if err := os.WriteFile(filepath.Join(root, "index.json"), b, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			damage(t, root, base)
+
+			ro, err := storage.OpenForRead(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			metas, err := ro.List(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, m := range metas {
+				if m.ID == unindexed.ID {
+					t.Fatalf("recovered %s, whose base cannot be loaded", unindexed.ID)
+				}
+			}
+		})
+	}
+}

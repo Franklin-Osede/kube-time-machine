@@ -49,9 +49,15 @@ helm upgrade ktm oci://ghcr.io/franklin-osede/charts/kube-time-machine \
 
 A slow initial list can delay readiness. If the logs show no `forbidden` errors and the informers still have not synced, check API server latency.
 
-**Alternative cause — snapshot writes are failing**
+**Alternative cause — the agent lost watch access after it started**
 
-Readiness requires a successful first flush. It also returns 503 after three consecutive flush failures. Check the agent logs for `snapshotter: flush failed` and follow [Scenario 2](#scenario-2-agent-stopped-recording--snapshots-freeze).
+A watch that already runs keeps working after its RBAC is removed, until client-go renews it (every 5 to 10 minutes). From then on every list and watch fails, and the informer keeps serving its last cache. Flushes still succeed, but they write that stale state as if it were the cluster. Once list and watch calls have kept failing for a minute with none succeeding, readiness returns 503 and `ktm_watch_healthy` drops to 0. The logs show `agent: watch failing; recording is stale until it recovers` and client-go's `Failed to watch ... forbidden`.
+
+_Resolution:_ restore RBAC as above. After an outage the agent always relists rather than resuming the old watch. Readiness returns only once the relisted state has reached the in-memory buffer (the logs show `agent: watch recovered; the buffer holds the relisted state`) and a flush taken after that has succeeded, so it can take up to one flush interval. Snapshots written during the outage are stale: a change made in that window appears in the first snapshot after recovery, timestamped then.
+
+**Alternative cause — snapshot writes are failing or stuck**
+
+Readiness requires a successful first flush. It returns 503 after three consecutive flush failures, and also when the last successful flush is older than three intervals, which catches a write that never returns, such as one blocked on a stalled volume. `ktm_last_flush_success_timestamp_seconds` on `/metrics` shows when the last one succeeded. Check the agent logs for `snapshotter: flush failed` and follow [Scenario 2](#scenario-2-agent-stopped-recording--snapshots-freeze).
 
 ---
 
@@ -254,7 +260,7 @@ The upgrade restarts the agent with the new list. Snapshots already written stil
 2. Run the `kubectl debug ... df -h /proc/1/root/var/lib/ktm` command from Scenario 2 — PVC should have headroom
 3. `ktm snapshot list | tail -5` — verify recent entries exist and timestamps are current
 4. `ktm blame Deployment/<ns>/<name>` on a known active resource — verify output renders
-5. Check `/metrics`: `ktm_flushes_total{kind="full"}` and `ktm_flushes_total{kind="delta"}` should be incrementing
+5. Check `/metrics`: `ktm_watch_healthy` should be `1`, and `ktm_last_flush_success_timestamp_seconds` should be within the last few intervals. `ktm_flushes_total` rising is not enough on its own: flushes keep succeeding while a watch is broken
 
 ---
 

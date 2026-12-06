@@ -8,7 +8,8 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/client-go/informers"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/cache"
 )
@@ -16,7 +17,6 @@ import (
 // Informers wires shared informers for Deployments and ConfigMaps into a
 // Buffer. Other kinds are recorded by DynamicInformers.
 type Informers struct {
-	factory   informers.SharedInformerFactory
 	deployInf cache.SharedIndexInformer
 	cmInf     cache.SharedIndexInformer
 	buf       *Buffer
@@ -25,35 +25,51 @@ type Informers struct {
 	// The handlers' own sync state, not the informers': an informer reports
 	// synced once its store holds the initial list, before its handlers have
 	// delivered those objects to the buffer.
-	synced []cache.InformerSynced
+	synced  []cache.InformerSynced
+	watches []*watchHealth
 }
 
 // NewInformers constructs Informers wired to buf. A resync of 0 disables
 // periodic resyncs: the watch already keeps the cache coherent. Events from
 // excludeNamespaces never reach the buffer.
 func NewInformers(client kubernetes.Interface, buf *Buffer, resync time.Duration, excludeNamespaces []string) *Informers {
-	factory := informers.NewSharedInformerFactory(client, resync)
 	excludeNS := make(map[string]struct{}, len(excludeNamespaces))
 	for _, ns := range excludeNamespaces {
 		if ns != "" {
 			excludeNS[ns] = struct{}{}
 		}
 	}
+	deployHealth, cmHealth := newWatchHealth("deployments"), newWatchHealth("configmaps")
+	deployments := client.AppsV1().Deployments(metav1.NamespaceAll)
+	configMaps := client.CoreV1().ConfigMaps(metav1.NamespaceAll)
 	in := &Informers{
-		factory:   factory,
-		deployInf: factory.Apps().V1().Deployments().Informer(),
-		cmInf:     factory.Core().V1().ConfigMaps().Informer(),
+		deployInf: cache.NewSharedIndexInformerWithOptions(
+			deployHealth.listerWatcher(
+				func(ctx context.Context, o metav1.ListOptions) (runtime.Object, error) {
+					return deployments.List(ctx, o)
+				},
+				deployments.Watch),
+			&appsv1.Deployment{}, cache.SharedIndexInformerOptions{ResyncPeriod: resync, ObjectDescription: "deployments"}),
+		cmInf: cache.NewSharedIndexInformerWithOptions(
+			cmHealth.listerWatcher(
+				func(ctx context.Context, o metav1.ListOptions) (runtime.Object, error) {
+					return configMaps.List(ctx, o)
+				},
+				configMaps.Watch),
+			&corev1.ConfigMap{}, cache.SharedIndexInformerOptions{ResyncPeriod: resync, ObjectDescription: "configmaps"}),
+		watches:   []*watchHealth{deployHealth, cmHealth},
 		buf:       buf,
 		excludeNS: excludeNS,
 		ready:     make(chan struct{}),
 	}
 	// AddEventHandler fails only on a stopped informer; these are new and not
 	// yet started, so an error here is a programming bug.
-	depReg, err := in.deployInf.AddEventHandler(in.deploymentHandler())
+	deployHealth.store, cmHealth.store = in.deployInf.GetStore(), in.cmInf.GetStore()
+	depReg, err := in.deployInf.AddEventHandler(deployHealth.tracking(in.deploymentHandler()))
 	if err != nil {
 		panic(fmt.Errorf("agent: register Deployment handler: %w", err))
 	}
-	cmReg, err := in.cmInf.AddEventHandler(in.configMapHandler())
+	cmReg, err := in.cmInf.AddEventHandler(cmHealth.tracking(in.configMapHandler()))
 	if err != nil {
 		panic(fmt.Errorf("agent: register ConfigMap handler: %w", err))
 	}
@@ -61,11 +77,31 @@ func NewInformers(client kubernetes.Interface, buf *Buffer, resync time.Duration
 	return in
 }
 
+// WithWatchErrorTolerance sets how long list/watch errors may persist before
+// WatchStatus reports unhealthy. The default is DefaultWatchErrorTolerance.
+func (i *Informers) WithWatchErrorTolerance(d time.Duration) *Informers {
+	for _, w := range i.watches {
+		w.setTolerance(d)
+	}
+	return i
+}
+
+// WatchStatus reports whether both handlers still deliver the cluster's
+// changes to the buffer, and when the latest recovery from an outage reached
+// the buffer (zero if none). It turns unhealthy once list/watch calls keep
+// failing past the tolerance, and healthy again only after a relist has
+// reached the buffer; see watchHealth. A flush that read the buffer before
+// the returned time recorded stale state.
+func (i *Informers) WatchStatus() (bool, time.Time) {
+	return watchStatus(i.watches)
+}
+
 // Start runs the informers and blocks until ctx is cancelled, returning
 // ctx.Err(). There is no sync timeout: if the initial list never completes,
 // Ready never closes and /readyz keeps failing.
 func (i *Informers) Start(ctx context.Context) error {
-	i.factory.Start(ctx.Done())
+	go i.deployInf.RunWithContext(ctx)
+	go i.cmInf.RunWithContext(ctx)
 	// WaitForCacheSync returns false only when ctx is done.
 	if !cache.WaitForCacheSync(ctx.Done(), i.synced...) {
 		return ctx.Err()

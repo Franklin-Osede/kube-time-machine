@@ -271,7 +271,7 @@ func TestSnapshotter_RunWaitsForReady(t *testing.T) {
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		if m, _ := store.List(context.Background()); len(m) > 0 {
-			if !s.FlushHealthy(3) {
+			if !s.FlushHealthy(3, 0) {
 				t.Fatal("snapshotter should be healthy after its initial flush")
 			}
 			return
@@ -312,7 +312,7 @@ func TestSnapshotter_FlushHealthDegradesAndRecovers(t *testing.T) {
 	s := agent.NewSnapshotter(agent.NewBuffer(), store, 10*time.Millisecond, 1).
 		WithBurstFlush(0, time.Hour)
 
-	if s.FlushHealthy(3) {
+	if s.FlushHealthy(3, 0) {
 		t.Fatal("snapshotter should not be ready before its first successful scheduled flush")
 	}
 
@@ -325,7 +325,7 @@ func TestSnapshotter_FlushHealthDegradesAndRecovers(t *testing.T) {
 	waitForFlushHealth(t, s, func(h agent.FlushHealth) bool {
 		return h.ConsecutiveFailures >= 3
 	})
-	if s.FlushHealthy(3) {
+	if s.FlushHealthy(3, 0) {
 		t.Fatal("snapshotter should be unhealthy after three consecutive failures")
 	}
 	failed := s.FlushHealth()
@@ -337,7 +337,7 @@ func TestSnapshotter_FlushHealthDegradesAndRecovers(t *testing.T) {
 	waitForFlushHealth(t, s, func(h agent.FlushHealth) bool {
 		return h.ConsecutiveFailures == 0 && !h.LastSuccess.IsZero()
 	})
-	if !s.FlushHealthy(3) {
+	if !s.FlushHealthy(3, 0) {
 		t.Fatal("snapshotter should recover readiness after a successful flush")
 	}
 
@@ -785,4 +785,59 @@ func TestGC_KeepsTheHeadTheNextDeltaBuildsOn(t *testing.T) {
 		t.Fatalf("Flush: %v", err)
 	}
 	reconstructAll(t, store)
+}
+
+// blockingDeltaStore lets the first flush (a full) through and blocks every
+// delta until release closes, like a write stuck on a stalled volume.
+type blockingDeltaStore struct {
+	storage.Store
+	release chan struct{}
+}
+
+func (b blockingDeltaStore) PutDelta(ctx context.Context, ts time.Time, prev types.SnapshotID, d delta.Delta) (types.SnapshotMeta, error) {
+	<-b.release
+	return b.Store.PutDelta(ctx, ts, prev, d)
+}
+
+// A flush that never returns records no failure, so only the age bound
+// surfaces it. FlushCounts, which /metrics reads, must not wait on it.
+func TestSnapshotter_StalledFlushFailsFreshness(t *testing.T) {
+	store := blockingDeltaStore{Store: newFSStore(t), release: make(chan struct{})}
+	s := agent.NewSnapshotter(agent.NewBuffer(), store, 10*time.Millisecond, 100).
+		WithBurstFlush(0, time.Hour)
+
+	ready := make(chan struct{})
+	close(ready)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx, ready) }()
+	t.Cleanup(func() {
+		close(store.release)
+		cancel()
+		<-done
+	})
+
+	waitForFlushHealth(t, s, func(h agent.FlushHealth) bool { return !h.LastSuccess.IsZero() })
+	const maxAge = 100 * time.Millisecond
+	deadline := time.Now().Add(5 * time.Second)
+	for s.FlushHealthy(3, maxAge) {
+		if time.Now().After(deadline) {
+			t.Fatal("still healthy while every flush after the first is stuck")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if h := s.FlushHealth(); h.ConsecutiveFailures != 0 {
+		t.Fatalf("test is invalid: the stall was reported as a failure: %+v", h)
+	}
+	if !s.FlushHealthy(3, 0) {
+		t.Fatal("without an age bound the stall should look healthy; the bound is what catches it")
+	}
+
+	counted := make(chan struct{})
+	go func() { s.FlushCounts(); close(counted) }()
+	select {
+	case <-counted:
+	case <-time.After(time.Second):
+		t.Fatal("FlushCounts blocked behind the stuck flush; /metrics would hang")
+	}
 }

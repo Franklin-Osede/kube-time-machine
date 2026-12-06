@@ -7,14 +7,59 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `/metrics` exposes `ktm_last_flush_success_timestamp_seconds` and
+  `ktm_watch_healthy`.
+
 ### Changed
 
+- A successful `ktm rollback` says Kubernetes accepted the update, instead of
+  claiming the resource now matches the snapshot: admission webhooks can
+  change the object, and a Deployment still has to roll out.
+- `ktm rollback` keeps a Deployment's live `spec.replicas` instead of restoring
+  the recorded count, which could cut capacity mid-incident, for example
+  undoing an HPA scale-up. It prints a note when the counts differ
+  (ADR-0006 amendment).
 - The chart schema refuses `rbac.extraRules` entries with a wildcard API group
   or resource, or with `secrets`. Such a rule let the agent's service account
   read Secrets, which the agent never records.
 
 ### Fixed
 
+- Opening a store recovers committed snapshots that `index.json` omits, as a
+  crash between writing a snapshot and updating the index leaves. Before,
+  such a snapshot was hidden from `list`, `blame` and retention, which could
+  delete its base, yet reappeared in any copy whose index was rebuilt. The
+  agent persists the repair; the CLI repairs in memory only. A snapshot is
+  recovered only if it and every snapshot it is built on load from disk.
+- `ktm blame` walks each delta after the snapshot it was built on and judges
+  its operation against that snapshot. After a clock step back across an
+  agent restart it applied the old run's last delta to the new run's full
+  snapshot, and labelled changes by timestamp neighbour, so it could report a
+  state no snapshot has, or CREATED and MODIFIED the wrong way round. A full
+  snapshot stamped earlier than a snapshot walked before it is marked `?`; a
+  step back past the start of the previous run is not detected.
+- `ktm blame` reads every delta on the chain, including ones that touch only
+  other kinds. It used to walk past an unreadable one and exit cleanly while
+  `ktm snapshot show` failed on every snapshot built on it.
+- `ktm blame` no longer fails outright when one snapshot cannot be read. It
+  prints the rest of the timeline, names the skipped snapshots and exits
+  non-zero.
+- Readiness now fails when the agent stops receiving changes. Before, an agent
+  whose watches were forbidden mid-run (for example, a deleted
+  ClusterRoleBinding) stayed Ready and kept writing its stale cache as new
+  snapshots, so the history claimed a state the cluster no longer had.
+  Readiness now returns 503 once list and watch calls keep failing for a
+  minute, including 429 and connection-refused errors that client-go retries
+  silently. After such an outage the agent relists instead of resuming the
+  watch, and readiness returns only once the relisted state has reached the
+  buffer and a flush taken after that has succeeded. The informers sync with
+  a plain list instead of WatchList, so that a completed sync is observable.
+- Readiness also fails when the last successful flush is older than three
+  intervals, so a write stuck on a stalled volume surfaces; before, only
+  completed failures counted. `/metrics` no longer waits on a flush in
+  progress.
 - The install commands in the README and `docs/install.md` stop when a
   download fails, a binary's checksum entry is missing or repeated, or a
   checksum does not match. Before, the binaries were moved into place and made

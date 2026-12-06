@@ -35,14 +35,14 @@ Items move to issues or the CHANGELOG as they are picked up.
 
 - [ ] `Local.List` copies the index slice but not each entry's `Kinds` slice,
       so a caller can mutate stored metadata. No caller does today; clone it.
-- [ ] `ktm blame` replays deltas in timestamp order and ignores `PrevID`.
-      After a clock step back across a restart it can disagree with
-      `ktm snapshot show`, which follows the chain. A full written after restart
-      can sort between an older full and its quiet delta, causing blame to omit
-      a transition that `snapshot show` can reconstruct.
-- [ ] Reconcile committed snapshot directories missing from a valid index. GC
-      cannot collect an unindexed delta or protect its base. A later rebuild
-      can expose a delta whose base has already expired.
+- [ ] Full snapshots have no `PrevID` and metadata no run identifier, so
+      `ktm blame` cannot order a full against the run before it when the clock
+      steps back; it marks the row `?`. A clock that steps back by more than
+      a whole run goes undetected. Ordering by run would need a format change
+      and an ADR.
+- [ ] Directories left by a write interrupted before `meta.json` are never
+      indexed and never removed, so they leak disk space. Decide whether the
+      writer may delete them at open.
 - [ ] If `atomicWriteJSON` fails after its rename (the parent-directory
       fsync), `appendIndex` reports failure although `index.json` already
       lists the new ID, and `PutFull`/`PutDelta` remove the directory. The

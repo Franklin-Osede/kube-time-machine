@@ -55,9 +55,14 @@ That makes the history sampled, not a log of every write:
 - `blame` shows which field managers had touched the resource at each
   snapshot. That is evidence of who was involved, not proof of who made a
   given change.
-- `blame` orders snapshots by timestamp. If the node clock steps back across
-  an agent restart, it can miss a change that `ktm snapshot show` still
-  reconstructs (tracked in [TODO.md](TODO.md)).
+- `blame` walks each delta after the snapshot it was built on, and each
+  row's state is what `ktm snapshot show` reconstructs for that snapshot. A
+  full snapshot does not record what came before it, so if the node clock
+  steps back across an agent restart, `blame` marks that row `?`: its order
+  against the row above is unknown. A step back past the start of the
+  previous run is not detected, and rows can then be out of order unmarked.
+  A snapshot that cannot be read is left out and named, and the command
+  exits non-zero.
 
 ## Prerequisites
 
@@ -190,6 +195,7 @@ Rollback safety checks:
 | Declined or unanswered prompt | Writes nothing and exits non-zero. Only `y` or `yes` on stdin confirms; empty or closed stdin aborts, so scripts pass `--yes` |
 | Unrecorded annotations | Keeps their live values instead of deleting them; never writes KTM's own `ktm.io/` annotations |
 | Owners and finalizers | Update keeps the live `ownerReferences` and `finalizers`; `--allow-create` refuses a snapshot that has either |
+| Replica count | A Deployment Update keeps the live `spec.replicas`, so an HPA's or an operator's scaling is not undone; the CLI says so when the snapshot had a different count |
 
 ## How it compares
 

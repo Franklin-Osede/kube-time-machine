@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Franklin-Osede/kube-time-machine/internal/delta"
@@ -31,16 +32,22 @@ type Snapshotter struct {
 	retainDays        int
 	now               func() time.Time
 
-	mu         sync.Mutex
-	prevState  delta.Snapshot
-	prevID     types.SnapshotID
-	flushNum   int
-	flushFull  int
-	flushDelta int
+	mu        sync.Mutex
+	prevState delta.Snapshot
+	prevID    types.SnapshotID
+	flushNum  int
 
-	healthMu            sync.RWMutex
-	lastFlushAttempt    time.Time
-	lastFlushSuccess    time.Time
+	// Atomic, not under mu: a flush stuck on a stalled disk holds mu, and
+	// /metrics must still answer.
+	flushFull  atomic.Int64
+	flushDelta atomic.Int64
+
+	healthMu         sync.RWMutex
+	lastFlushAttempt time.Time
+	lastFlushSuccess time.Time
+	// lastSuccessStarted is when the last successful flush began, so its
+	// buffer read came no earlier.
+	lastSuccessStarted  time.Time
 	lastFlushErr        error
 	consecutiveFailures int
 }
@@ -120,7 +127,7 @@ func (s *Snapshotter) Flush(ctx context.Context) (types.SnapshotMeta, error) {
 		s.prevState = curr
 		s.prevID = meta.ID
 		s.flushNum++
-		s.flushFull++
+		s.flushFull.Add(1)
 		return meta, nil
 	}
 
@@ -132,16 +139,14 @@ func (s *Snapshotter) Flush(ctx context.Context) (types.SnapshotMeta, error) {
 	s.prevState = curr
 	s.prevID = meta.ID
 	s.flushNum++
-	s.flushDelta++
+	s.flushDelta.Add(1)
 	return meta, nil
 }
 
 // FlushCounts returns the number of successful full and delta flushes since
-// the agent started. Safe to call concurrently with Flush and Run.
+// the agent started. It does not block on a flush in progress.
 func (s *Snapshotter) FlushCounts() (full, delta int) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.flushFull, s.flushDelta
+	return int(s.flushFull.Load()), int(s.flushDelta.Load())
 }
 
 // FlushHealth returns the latest persistence outcome recorded by Run. Direct
@@ -158,16 +163,31 @@ func (s *Snapshotter) FlushHealth() FlushHealth {
 }
 
 // FlushHealthy reports whether the scheduled recording loop has persisted at
-// least one snapshot and has fewer than maxFailures consecutive failures.
-func (s *Snapshotter) FlushHealthy(maxFailures int) bool {
+// least one snapshot, has fewer than maxFailures consecutive failures, and,
+// when maxAge > 0, succeeded within maxAge. The age bound catches a flush
+// that never returns, such as one blocked on a stalled volume: it records no
+// failure, so the failure count alone would stay healthy forever.
+func (s *Snapshotter) FlushHealthy(maxFailures int, maxAge time.Duration) bool {
 	if maxFailures < 1 {
 		maxFailures = 1
 	}
 	health := s.FlushHealth()
-	return !health.LastSuccess.IsZero() && health.ConsecutiveFailures < maxFailures
+	if health.LastSuccess.IsZero() || health.ConsecutiveFailures >= maxFailures {
+		return false
+	}
+	return maxAge <= 0 || s.now().Sub(health.LastSuccess) <= maxAge
 }
 
-func (s *Snapshotter) recordFlushOutcome(err error) {
+// FlushedSince reports whether a flush recorded by Run that began at or
+// after t has succeeded, so its snapshot holds whatever the buffer had at t.
+// True for a zero t once any flush has succeeded.
+func (s *Snapshotter) FlushedSince(t time.Time) bool {
+	s.healthMu.RLock()
+	defer s.healthMu.RUnlock()
+	return !s.lastSuccessStarted.IsZero() && !s.lastSuccessStarted.Before(t)
+}
+
+func (s *Snapshotter) recordFlushOutcome(started time.Time, err error) {
 	now := s.now()
 	s.healthMu.Lock()
 	defer s.healthMu.Unlock()
@@ -178,6 +198,7 @@ func (s *Snapshotter) recordFlushOutcome(err error) {
 		return
 	}
 	s.lastFlushSuccess = now
+	s.lastSuccessStarted = started
 	s.consecutiveFailures = 0
 }
 
@@ -307,12 +328,15 @@ func (s *Snapshotter) Run(ctx context.Context, ready <-chan struct{}) error {
 	doFlush := func(reason string) {
 		// GC first, so a full volume can free space for this flush.
 		s.gc(ctx)
+		// Wall time, not s.now: it is compared with watch catch-up times,
+		// and s.now may be a test clock that only shapes snapshot IDs.
+		started := time.Now()
 		if _, err := s.Flush(ctx); err != nil {
-			s.recordFlushOutcome(err)
+			s.recordFlushOutcome(started, err)
 			slog.Error("snapshotter: flush failed", "err", err, "reason", reason)
 			return
 		}
-		s.recordFlushOutcome(nil)
+		s.recordFlushOutcome(started, nil)
 	}
 
 	// Prove storage is writable before readiness can become true.
