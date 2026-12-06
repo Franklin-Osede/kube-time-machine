@@ -1,5 +1,10 @@
 # kube-time-machine
 
+[![CI](https://github.com/Franklin-Osede/kube-time-machine/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Franklin-Osede/kube-time-machine/actions/workflows/ci.yml)
+[![E2E](https://github.com/Franklin-Osede/kube-time-machine/actions/workflows/e2e.yml/badge.svg?branch=main)](https://github.com/Franklin-Osede/kube-time-machine/actions/workflows/e2e.yml)
+[![Release](https://img.shields.io/github/v/release/Franklin-Osede/kube-time-machine?include_prereleases&sort=semver)](https://github.com/Franklin-Osede/kube-time-machine/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 kube-time-machine (KTM) records the declarative state of Kubernetes Deployments
 and ConfigMaps over time, so that during an incident you can see what changed,
 when, and roll one resource back to an earlier state. I built it because "what
@@ -24,6 +29,11 @@ state at any snapshot, diffing two snapshots, a per-resource timeline (`blame`),
 and rolling one resource back with a preview and an optimistic-concurrency
 check. An experimental `--watch-resources` flag records other kinds for diff
 and blame only.
+
+On `main`, not yet in a published build: `/readyz` also fails when the agent
+stops receiving changes from the API server or its last successful write is
+too old, so a stale history cannot pass as a current one, and `/metrics`
+exposes when the last flush succeeded. See [docs/runbook.md](docs/runbook.md).
 
 Planned, not built: querying the in-cluster agent without copying its volume,
 cloud storage, a web UI, multi-cluster. See [docs/roadmap.md](docs/roadmap.md).
